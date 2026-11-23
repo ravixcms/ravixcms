@@ -26,7 +26,7 @@ from apps.public.seo import absolute_url, clip, make_seo
 from apps.public.views import _crumbs
 from apps.sites.middleware import current_site
 
-from . import gateways, services
+from . import gateways, services, theme_pages
 from .forms import CheckoutForm
 from apps.core import modules
 
@@ -49,16 +49,23 @@ class ShopView(View):
     def render(self, request, template, ctx, *, title, description="", robots="", status=200, jsonld=None, og_image="", path=None, crumbs=()):
         shop_settings = ShopSettings.for_site(self.site)
         ctx = {**ctx, "shop_settings": shop_settings, "currency": shop_settings.currency, "site_obj": self.site, "cart_count": sum(services.cart_raw(request, self.site).values()) if hasattr(request, "session") else 0}
-        body = mark_safe('<link rel="stylesheet" href="' + static("shop/shop.css") + '"><div class="container shop">'
-                         + render_to_string(f"shop/public/{template}", ctx, request=request) + "</div>")
-        item = PageItem(title=title, url=request.path, body_html=body, date_display="", date_iso="", builder=True, show_title=True)
         breadcrumbs = _crumbs((gettext("Home"), "/"), (gettext("Shop"), reverse("shop:list")), *crumbs, (title, "")) if crumbs is not None else _crumbs((gettext("Home"), "/"), (title, ""))
 
         def seo(site):
             return make_seo(request, site, title=title, description=description, path=path or request.path, robots=robots, og_image=og_image,
                             og_type="website", jsonld=jsonld)
 
-        response = render_page(request, "page_detail.html", {"page": item, "breadcrumbs": breadcrumbs}, status=status, seo_factory=seo)
+        def standard(resolved, base):
+            """The core's own page: the shop HTML inside the theme's page_detail.html (used when the theme ships no override)."""
+            body = mark_safe('<link rel="stylesheet" href="' + static("shop/shop.css") + '"><div class="container shop">'
+                             + render_to_string(f"shop/public/{template}", ctx, request=request) + "</div>")
+            item = PageItem(title=title, url=request.path, body_html=body, date_display="", date_iso="", builder=True, show_title=True)
+            return {"page": item, "breadcrumbs": breadcrumbs}
+
+        override = None
+        if template in theme_pages.BUILDERS:  # the theme may ship templates/shop/<template> (see docs/themes.md)
+            override = (theme_pages.theme_template_name(template), lambda: theme_pages.build_context(template, request, ctx, title=title, breadcrumbs=breadcrumbs))
+        response = render_page(request, "page_detail.html", standard, status=status, seo_factory=seo, override=override)
         response["Cache-Control"] = "private, no-store"  # صفحه توکن CSRF/نشست دارد؛ نباید در کش عمومی بماند
         return response
 

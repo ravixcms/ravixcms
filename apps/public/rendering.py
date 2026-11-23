@@ -9,6 +9,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.http import HttpResponse
@@ -18,6 +19,7 @@ from django.urls import reverse
 from django.utils.cache import patch_vary_headers
 
 from apps.content.models import Category, Page
+from apps.core import modules
 from apps.core.models import SiteSettings
 from apps.media_library.models import Media
 from apps.themes import engine, preview, registry, services
@@ -175,6 +177,54 @@ def _build_viewer(request, edit_url: str = ""):
     }
 
 
+def _shop_live() -> bool:
+    return bool(settings.SHOP_ENABLED and modules.is_enabled("shop"))
+
+
+def _build_shop(request) -> dict:
+    """``shop`` in the context of every page: whether the shop is on, the visitor's cart size and the shop's addresses.
+
+    The cart lives in the session, so a visitor without a session cookie has 0 items and the page stays shareable by the public
+    cache; with a cookie the page is already private (see ``_apply_headers``)."""
+    off = {"enabled": False, "cart_count": 0, "cart_url": "", "list_url": "", "orders_url": ""}
+    if not _shop_live():
+        return off
+    from apps.sites.middleware import current_site
+
+    site = current_site(request)
+    if site is None:
+        return off
+    count = 0
+    if preview.has_session_cookie(request):
+        from apps.shop import services
+
+        try:
+            count = sum(int(v) for v in services.cart_raw(request, site).values())
+        except (TypeError, ValueError, AttributeError):
+            count = 0
+    return {"enabled": True, "cart_count": max(count, 0), "cart_url": reverse("shop:cart"), "list_url": reverse("shop:list"), "orders_url": reverse("shop:my_orders")}
+
+
+def _build_account(request) -> dict:
+    """``account`` in the context of every page: whether the visitor is signed in, their name and the sign-in / account addresses.
+
+    Like the cart, the signed-in state is only read when the request carries a session cookie."""
+    login = reverse("accounts:login") + "?" + urlencode({"next": request.path})
+    state = {"authenticated": False, "name": "", "login_url": login, "register_url": reverse("accounts:register"), "account_url": "", "logout_url": ""}
+    if not preview.has_session_cookie(request):
+        return state
+    user = request.user
+    if not user.is_authenticated:
+        return state
+    return {**state, "authenticated": True, "name": user.display_name, "account_url": reverse("accounts:profile"), "logout_url": reverse("accounts:logout")}
+
+
+def theme_has_template(theme, name: str) -> bool:
+    """Does the theme ship this (optional) template? ``name`` is always one of the fixed names the core asks for."""
+    path = theme.templates_dir / name
+    return path.is_file() and not path.is_symlink()
+
+
 def base_context(request, resolved: Resolved, *, embedded: bool = False, edit_url: str = "") -> dict:
     doc = resolved.doc
     site = _build_site(request, doc)
@@ -195,6 +245,8 @@ def base_context(request, resolved: Resolved, *, embedded: bool = False, edit_ur
         "feeds": feed_links(request, site_name=site["name"]),
         "languages": language_links(request),
         "viewer": _build_viewer(request, edit_url),
+        "shop": _build_shop(request),
+        "account": _build_account(request),
         "is_preview": resolved.is_preview,
         "embedded": embedded,
     }
@@ -233,18 +285,27 @@ def _apply_headers(response, request, resolved: Resolved, *, embedded: bool, sta
 
 
 def render_page(request, template: str, context: dict, *, status: int = 200, embedded: bool = False,
-                force_draft: bool = False, edit_url: str = "", seo_factory=None) -> HttpResponse:
+                force_draft: bool = False, edit_url: str = "", seo_factory=None, override=None) -> HttpResponse:
     """``seo_factory(site)`` دادهٔ سئو را با اطلاعات سایت می‌سازد (تا هر ویو دوباره کوئری نزند).
 
     ``context`` یا یک dict است یا تابعی ``(resolved, base_ctx) -> dict`` برای ویوهایی (مثل صفحه اصلی) که برای ساخت
     داده‌هایشان به قالب/پیکربندی انتخاب‌شده نیاز دارند؛ این‌طور قالب و تنظیمات فقط یک‌بار خوانده می‌شوند.
+
+    ``override=(template_name, factory)``: an optional template the active theme may ship (the shop pages). When the theme has
+    that file it is rendered with ``factory()`` as the extra context instead of ``template``/``context``; otherwise (or if
+    rendering it fails) the page is rendered exactly as without ``override``.
     """
     try:
         resolved = resolve(request, force_draft=force_draft)
     except ThemeUnavailable:
         return _unavailable()
     base = base_context(request, resolved, embedded=embedded, edit_url=edit_url)
-    extra = context(resolved, base) if callable(context) else context
+    legacy_template = template
+    use_override = override is not None and theme_has_template(resolved.theme, override[0])
+    if use_override:
+        template, extra = override[0], override[1]()
+    else:
+        extra = context(resolved, base) if callable(context) else context
     ctx = {**base, **extra}
     page = ctx.get("page")
     if getattr(page, "builder", False) and getattr(page, "full_width", False) and not getattr(resolved.theme, "studio_full_width", False):
@@ -253,6 +314,9 @@ def render_page(request, template: str, context: dict, *, status: int = 200, emb
     try:
         html = engine.render(resolved.theme, template, ctx)
     except (TemplateDoesNotExist, TemplateSyntaxError):
+        if use_override:  # a broken optional template must not take the page down: fall back to the core's own page
+            logger.exception("The theme template “%s” of theme “%s” failed; the standard page was used instead.", template, resolved.theme.slug)
+            return render_page(request, legacy_template, context, status=status, embedded=embedded, force_draft=force_draft, edit_url=edit_url, seo_factory=seo_factory)
         default = registry.get_theme(DEFAULT_THEME)
         if resolved.theme.slug == DEFAULT_THEME or default is None or not default.valid:
             raise

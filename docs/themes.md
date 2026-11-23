@@ -116,6 +116,7 @@ python manage.py check_themes my-theme
 themes/<slug>/
 ├── theme.json          # الزامی
 ├── templates/          # فقط فایل‌های .html (قالب‌های الزامی بالا + partials دلخواه)
+│   └── shop/           # اختیاری: جایگزین صفحه‌های فروشگاه (بخش «صفحه‌های فروشگاه»)
 ├── static/             # css, js, تصویر، فونت (فایل .html ممنوع)
 ├── README.md           # اختیاری
 └── LICENSE             # اختیاری
@@ -175,6 +176,48 @@ themes/<slug>/
 متغیر `languages` در همهٔ صفحه‌ها برای هر ۱۰ زبان یک `LanguageLink` دارد: `code` (مثل `pt-br`، مقدار ارسالی به نمای زبان)، `hreflang` (مثل `pt-BR`)، `name` و `short_name` (نام بومی با/بدون منطقه)، `url`، `current`، `dir`.
 `url` همان صفحه در زبان تازه است؛ برای نوشته، دسته و برچسب وبلاگ همان زبان است (هر نوشته یک زبان دارد) و برای برگهٔ ثابت وقتی محتوا بر پایهٔ زبان جداست صفحهٔ اصلی آن زبان.
 هر گزینه را دکمهٔ یک فرم `POST` به `{% url 'set_language' %}` با فیلدهای `language` و `next` (= `url`) بسازید تا انتخاب بازدیدکننده ذخیره شود؛ بدون جاوااسکریپت هم کار می‌کند. `{% language_switcher %}` همان گزینش ساده (select) برای پاورقی است.
+
+### وضعیت فروشگاه و حساب (`shop` و `account`)
+این دو متغیر در **همهٔ** صفحه‌ها هستند (از نسخهٔ 0.11.0):
+
+- `shop`: `enabled` (ماژول فروشگاه روشن است؟)، `cart_count` (تعداد کالاهای سبد بازدیدکننده)، `cart_url`، `list_url`، `orders_url`. وقتی فروشگاه خاموش است `enabled` نادرست و بقیه خالی یا صفر است.
+- `account`: `authenticated`، `name`، `login_url` (با `next` همین صفحه)، `register_url`، و فقط برای کاربر واردشده `account_url` (نمایهٔ کاربر) و `logout_url` (باید با `POST` فراخوانی شود).
+
+سبد و نشست فقط وقتی خوانده می‌شوند که درخواست کوکی نشست داشته باشد؛ بازدیدکنندهٔ بی‌کوکی همیشه `cart_count = 0` و `authenticated = false` می‌بیند و صفحه‌اش در کش عمومی می‌ماند (صفحهٔ بازدیدکنندهٔ دارای نشست از قبل `private` است). هرگز از این مقادیر برای تصمیم امنیتی استفاده نکنید؛ فقط برای نمایش‌اند.
+
+### صفحه‌های فروشگاه (اختیاری؛ از 0.11.0)
+اگر قالب هیچ‌کدام از فایل‌های زیر را نداشته باشد، صفحه‌های فروشگاه مثل همیشه از هسته می‌آیند (HTML فروشگاه داخل `page_detail.html` قالب). هر فایلی که قالب بگذارد جای همان صفحه را می‌گیرد:
+
+```
+templates/shop/list.html       # فهرست و جست‌وجوی محصولات
+templates/shop/detail.html     # صفحهٔ محصول
+templates/shop/cart.html       # سبد
+templates/shop/checkout.html   # تسویه
+templates/shop/order.html      # صفحهٔ سفارش (پرداخت، دانلود)
+templates/shop/my_orders.html  # سفارش‌های من
+```
+
+هر یک یک **صفحهٔ کامل** است (معمولاً `{% extends "base.html" %}` و `{% block content %}`) و علاوه بر متغیرهای مشترک، دو متغیر دارد: `breadcrumbs` و `shop_page` (فیلدهای زیر؛ تعریف در `apps/shop/dto.py`). قالب به مدل‌ها، فرم‌ها، نشست و `request` دسترسی ندارد؛ پول از پیش برای زبان و ارز بازدیدکننده فرمت شده است (`*_display`) و عددهای متناظر (`price`، `total` …) فقط برای نمایش/مرتب‌سازی‌اند، نه پرداخت. قیمت نهایی همیشه سمت سرور حساب می‌شود.
+
+اگر فایلی هنگام رندر خطا بدهد (مثلاً `extends` به فایل ناموجود)، همان صفحه با نسخهٔ هسته نمایش داده می‌شود و خطا در لاگ می‌آید.
+
+**فرم‌ها:** هر فرم `POST` باید فیلد مخفی `csrfmiddlewaretoken` با مقدار `shop_page.csrf_token` داشته باشد (برچسب `{% csrf_token %}` در موتور قالب کار نمی‌کند). نشانی‌ها از خود DTO می‌آیند (`add_url`، `update_url`، `submit_url`، `pay_url`).
+
+| صفحه | `shop_page` |
+|---|---|
+| همه | `title` |
+| `list` | `products[]`، `categories[]` (با `depth` و `current`)، `pagination` (همان ساختار بالا؛ `None` وقتی یک صفحه است)، `q`، `category`، `kind`، `sort`، `tag`، `current_tag`، `filtered`، `total`، `action_url`؛ فرم فیلتر یک `GET` به `action_url` با فیلدهای `q`، `category`، `kind` (`physical`/`variable`/`digital`)، `sort` (`price_asc`/`price_desc`/`name`)، `tag` |
+| `detail` | `product`، `related[]`، `add_url`، `csrf_token`، `max_qty`. فرم افزودن به سبد فیلدهای `product` (= `product.id`)، `variant` (= `variants[].id`؛ فقط محصول متغیر) و `qty` (محصول دیجیتال تعداد ندارد) را `POST` می‌کند |
+| `cart` | `lines[]`، `totals`، `update_url`، `checkout_url`، `list_url`، `csrf_token`، `empty`، `all_ok`. فیلد تعداد هر خط: `lines[].qty_field` (مقدار `0` = حذف) |
+| `checkout` | `lines[]`، `totals`، `fields[]`، `form_errors[]`، `gateway_error`، `csrf_token`، `submit_url`، `needs_shipping`. هر فیلد: `name`، `id`، `label`، `kind` (`text`/`email`/`tel`/`textarea`/`radio`)، `value`، `required`، `errors[]`، `choices[]` (جفت `(value, label)` برای `radio`)، `attrs[]` (جفت‌های `dir`/`inputmode`/`autocomplete`/`rows`/`maxlength`). فیلد `gateway` فقط وقتی چند درگاه فعال است می‌آید |
+| `order` | `number`، `status`، `status_label`، `items[]`، `totals`، `events[]`، `can_pay`، `can_download`، `pay_url`، `gateways[]`، `csrf_token`، `created_display`. فرم پرداخت فیلد `gateway` را می‌فرستد؛ `items[].download_url` فقط برای کالای دیجیتالِ سفارش پرداخت‌شده پر است. نام، تلفن و نشانی مشتری هرگز به قالب داده نمی‌شود |
+| `my_orders` | `orders[]` با `number`، `url`، `date_display`، `status`، `status_label`، `total_display` |
+
+- `product`: `id`، `name`، `slug`، `url`، `kind`، `is_digital`، `is_variable`، `category` (`name`، `slug`، `url`، `path_name`)، `sku`، `image_url`، `price`، `price_display`، `price_high_display`، `has_price_range`، `old_price_display` و `has_discount`/`discount_percent` (برای محصول متغیر همیشه خالی)، `in_stock`، `stock` (`None` اگر موجودی کنترل نمی‌شود)، `low_stock`، `weight_grams`، و فقط در صفحهٔ محصول: `description`، `description_html` (متن escape‌شده با پاراگراف؛ بدون فیلتر چاپ شود)، `gallery[]` (`url`، `alt`)، `tags[]` (`name`، `slug`، `url`)، `variants[]` (`id`، `label`، `sku`، `price_display`، `old_price_display`، `in_stock`، `stock`، `low_stock`، `image_url`). در فهرست `gallery`، `tags` و `variants` خالی‌اند.
+- `lines[]` (سبد/تسویه): `key`، `product_name`، `product_url`، `label`، `sku`، `is_digital`، `qty`، `unit_price_display`، `old_unit_price_display`، `line_total_display`، `ok`، `problem` (`stock` یا `file` یا خالی)، `stock`، `qty_field`، `image_url`.
+- `totals`: `subtotal`، `discount`، `total`، `*_display`، `has_discount`، `needs_shipping`.
+
+متن‌های رابط را با `{% trans "…" %}` و فایل‌های `locale/<زبان>.json` قالب ترجمه کنید؛ برچسب فیلدهای فرم، `status_label` و پیام‌های `events[]` از هسته و به زبان بازدیدکننده می‌آیند.
 
 ### سفارشی‌سازی توسط مدیر (بدون دست‌زدن به کد)
 

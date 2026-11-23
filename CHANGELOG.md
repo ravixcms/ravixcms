@@ -3,6 +3,18 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-22
+
+A small, backward-compatible addition to the theme contract so a theme can design the shop pages itself. A theme that ships none of the new files, and every existing site, behaves exactly as in 0.10.1.
+
+### Themes
+- **Shop page overrides.** A theme may ship any of `templates/shop/list.html`, `detail.html`, `cart.html`, `checkout.html`, `order.html` and `my_orders.html`. Each one replaces that shop page with a full theme page (usually extending `base.html`) and receives plain data in `shop_page` (`apps/shop/dto.py`): products, categories, pagination, cart lines, totals, checkout form fields, order items and events, with money already formatted for the visitor's language and currency and a CSRF token for the page's forms. Themes never receive models, forms, the session or the request, and a customer's name, phone and address are never passed. Without the file the page is the core's own, inside `page_detail.html`, as before; if an overriding template fails to render the standard page is shown and the error is logged. The payment-gateway redirect and sandbox pages are not overridable.
+- **`shop` and `account` on every page.** `shop` (`enabled`, `cart_count`, `cart_url`, `list_url`, `orders_url`) and `account` (`authenticated`, `name`, `login_url`, `register_url`, `account_url`, `logout_url`) are now part of the context of every public page, so a header can show the cart size and a sign-in or account link. The cart and the signed-in state are read only when the request has a session cookie: a visitor without one gets `0` / signed out and the page stays cacheable.
+- Documented in `docs/themes.md` (shop and account state, shop page overrides). `api_version` stays `1`: nothing existing changed.
+
+### Tests
+- `apps/shop/tests/test_theme_override.py`: an override replaces only the page it is for, fallback to the core page (no override, failing template), every page's data (list, detail, cart, checkout, order, my orders), escaping of the description, no customer data in the order page, and the `shop` / `account` state with and without a session.
+
 ## [0.10.1] - 2026-11-13
 
 A fix release on top of 0.10.0 (the `v0.10.0` tag is unchanged): the browser CI job, the plugin restart message and the translation of plugin menus.
