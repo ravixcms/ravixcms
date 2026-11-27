@@ -57,7 +57,7 @@ class ShopView(View):
 
         def standard(resolved, base):
             """The core's own page: the shop HTML inside the theme's page_detail.html (used when the theme ships no override)."""
-            body = mark_safe('<link rel="stylesheet" href="' + static("shop/shop.css") + '"><div class="container shop">'
+            body = mark_safe('<link rel="stylesheet" href="' + static("shop/shop.css") + '"><div class="container shop">'  # nosec B703 B308 - static URL plus the core template's own autoescaped output
                              + render_to_string(f"shop/public/{template}", ctx, request=request) + "</div>")
             item = PageItem(title=title, url=request.path, body_html=body, date_display="", date_iso="", builder=True, show_title=True)
             return {"page": item, "breadcrumbs": breadcrumbs}

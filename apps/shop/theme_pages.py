@@ -78,7 +78,7 @@ def product_dto(p, cfg, *, full=False, variants=(), gallery=(), tags=()) -> Shop
         old_price_display=_money(cfg, p.price) if (p.has_discount and not variable) else "", has_discount=bool(p.has_discount and not variable),
         discount_percent=p.discount_percent if (p.has_discount and not variable) else 0,
         in_stock=bool(p.in_stock), stock=p.stock if tracked else None, low_stock=bool(p.is_low_stock), weight_grams=p.weight_grams if not variable else 0,
-        description=p.description if full else "", description_html=mark_safe(linebreaks_filter(p.description, autoescape=True)) if (full and p.description) else "",
+        description=p.description if full else "", description_html=mark_safe(linebreaks_filter(p.description, autoescape=True)) if (full and p.description) else "",  # nosec B703 B308 - linebreaks_filter(autoescape=True) escapes the text first
         gallery=tuple(ShopImage(url=_image_url(g.image), alt=g.alt or p.name) for g in gallery if g.image) if full else (),
         tags=tuple(_tag_dto(t) for t in tags) if full else (), variants=tuple(_variant_dto(v, cfg) for v in variants) if full else (),
     )
