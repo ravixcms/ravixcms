@@ -17,6 +17,8 @@ from deploy import restore_backup
 class RestoreBackupTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.lock_address = "\0ravix-test-restore-" + self.root.name
+        self.enterContext(patch("deploy.restore_backup.RESTORE_LOCK_ADDRESS", self.lock_address))
         self.backups = self.root / "backups"
         self.backups.mkdir()
         self.media = self.root / "media"
@@ -131,9 +133,10 @@ class RestoreBackupTests(TestCase):
         if sys.platform != "linux":
             self.skipTest("Linux abstract namespace lock")
         code = (
-            "from deploy.restore_backup import restore_lock; "
+            "from deploy import restore_backup; "
+            f"restore_backup.RESTORE_LOCK_ADDRESS = {self.lock_address!r}; "
             "from contextlib import ExitStack; "
-            "s = ExitStack(); s.enter_context(restore_lock()); print('locked', flush=True); input()"
+            "s = ExitStack(); s.enter_context(restore_backup.restore_lock()); print('locked', flush=True); input()"
         )
         # The mock patches subprocess.run globally, so start an actual holder with Popen.
         with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
@@ -160,3 +163,31 @@ class RestoreBackupTests(TestCase):
         self.assertEqual(self.run_restore(), 2)
         self.assertEqual(len(self.pg.call_args.kwargs["pass_fds"]), 1)
         self.assertEqual(self.run_restore(), 0)
+
+    def test_insufficient_scratch_space_rejects_before_database(self):
+        with patch("deploy.restore_backup.filesystem", return_value=(1, 4096, 0)):
+            self.assertEqual(self.run_restore("--exact"), 2)
+        self.pg.assert_not_called()
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def test_preview_checks_destination_capacity_separately(self):
+        def filesystem(path):
+            return (2, 4096, 0) if path == self.root else (1, 4096, 1024 * 1024)
+
+        with patch("deploy.restore_backup.filesystem", side_effect=filesystem):
+            self.assertEqual(self.run_restore("--exact", "--dry-run"), 2)
+        self.pg.assert_not_called()
+        self.assertFalse(list(self.root.glob(".media.restore-*")))
+
+    def test_shared_filesystem_combines_extraction_and_replacement(self):
+        with patch("deploy.restore_backup.filesystem", return_value=(1, 4096, 30000)):
+            self.assertEqual(self.run_restore("--exact", "--dry-run"), 2)
+            self.pg.assert_not_called()
+            self.assertEqual(self.run_restore("--dry-run"), 0)
+
+    def test_replacement_enospc_preserves_live_tree_before_database(self):
+        with patch("deploy.restore_backup.shutil.copytree", side_effect=OSError(28, "No space left")):
+            self.assertEqual(self.run_restore("--exact"), 2)
+        self.assertEqual(self.pg.call_count, 1)
+        self.assertIn("--list", self.pg.call_args.args[0])
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")

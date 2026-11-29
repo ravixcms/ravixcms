@@ -16,6 +16,8 @@ import tarfile
 from tempfile import TemporaryDirectory, mkdtemp
 
 
+RESTORE_LOCK_ADDRESS = "\0ravix-postgres-restore-v1"
+
 ROOTS = {
     "media": ("MEDIA", "media"),
     "shop_private": ("PRIVATE", "shop_private"),
@@ -101,18 +103,25 @@ def validate_tree(root, *, exact):
                 raise ValueError(f"Unsafe entry in the destination: {entry}")
 
 
-def stage_archive(archive, target, staged):
+def archive_members(tar, target):
     seen = set()
+    for member in tar:
+        path = PurePosixPath(member.name)
+        if (not path.parts or path.parts[0] != target.name or ".." in path.parts
+                or path in seen or protected_name(path.relative_to(target.name))
+                or not (member.isdir() or member.isfile())
+                or (len(path.parts) == 1 and not member.isdir())):
+            raise ValueError(f"Unsafe archive member: {member.name!r}")
+        seen.add(path)
+        yield member, path
+    if PurePosixPath(target.name) not in seen:
+        raise ValueError(f"Missing root directory in {tar.name}")
+
+
+def stage_archive(archive, target, staged):
     directories = []
     with tarfile.open(archive, "r:gz") as tar:
-        for member in tar:
-            path = PurePosixPath(member.name)
-            if (not path.parts or path.parts[0] != target.name or ".." in path.parts
-                    or path in seen or protected_name(path.relative_to(target.name))
-                    or not (member.isdir() or member.isfile())
-                    or (len(path.parts) == 1 and not member.isdir())):
-                raise ValueError(f"Unsafe archive member: {member.name!r}")
-            seen.add(path)
+        for member, path in archive_members(tar, target):
             output = staged.joinpath(*path.parts[1:])
             if member.isdir():
                 output.mkdir(parents=True, exist_ok=True)
@@ -124,8 +133,43 @@ def stage_archive(archive, target, staged):
                 output.chmod(member.mode & 0o777)
     for directory, mode in reversed(directories):
         directory.chmod((mode & 0o777) | 0o700)
-    if PurePosixPath(target.name) not in seen:
-        raise ValueError(f"Missing root directory in {archive.name}")
+
+
+def filesystem(path):
+    probe = path
+    while not probe.exists():
+        probe = probe.parent
+    info = os.statvfs(probe)
+    block = info.f_frsize or info.f_bsize
+    return probe.stat().st_dev, block, block * info.f_bavail
+
+
+def allocation(block, size):
+    return ((size + block - 1) // block + 1) * block
+
+
+def archive_allocation(archive, target, block):
+    directories = set()
+    total = 0
+    with tarfile.open(archive, "r:gz") as tar:
+        for member, path in archive_members(tar, target):
+            directories.update(path.parents)
+            if member.isdir():
+                directories.add(path)
+            else:
+                total += allocation(block, member.size)
+    return total + len(directories) * block
+
+
+def check_capacity(requirements):
+    totals = {}
+    for path, device, available, needed in requirements:
+        previous, free, _ = totals.get(device, (0, available, path))
+        totals[device] = (previous + needed, min(free, available), path)
+    for needed, available, path in totals.values():
+        if needed > available:
+            raise ValueError(f"Insufficient estimated restore space near {path}: "
+                             f"need {needed} bytes, {available} available.")
 
 
 @contextmanager
@@ -134,7 +178,7 @@ def restore_lock():
     # this network namespace. There is no pathname or stale file to replace.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
         try:
-            lock.bind("\0ravix-postgres-restore-v1")
+            lock.bind(RESTORE_LOCK_ADDRESS)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 raise ValueError("Another Ravix restore is active in this network namespace.") from exc
@@ -153,24 +197,44 @@ def restore_locked(args, lock_fd):
     protected.append(dump.parent.resolve())
     with TemporaryDirectory(prefix="ravix-restore-") as tmp:
         scratch = Path(tmp)
+        scratch_device, scratch_block, scratch_free = filesystem(scratch)
+        # Check before copying compressed inputs. Verify the private copies before
+        # inspecting or extracting their stated expansion.
+        copy_bytes = sum(allocation(scratch_block, p.stat().st_size) for p in (dump, *args.archives))
+        check_capacity([(scratch, scratch_device, scratch_free, copy_bytes)])
         verified_dump = verified_files(dump, args.archives, scratch)
+        scratch_device, scratch_block, scratch_free = filesystem(scratch)
+        requirements = []
         plans = []
         for index, archive in enumerate(args.archives):
             kind = archive.name.removeprefix(dump.stem + ".").removesuffix(".tar.gz")
             env_name, default = ROOTS[kind]
             target = managed_target(os.environ["RAVIX_RESTORE_" + env_name], default, protected, args.exact)
-            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, _ in plans):
+            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, _, _ in plans):
                 raise ValueError(f"Overlapping managed roots: {target}")
             validate_tree(target, exact=args.exact)
             staged = scratch / str(index)
+            source = scratch / archive.name
+            scratch_bytes = archive_allocation(source, target, scratch_block)
+            requirements.append((scratch, scratch_device, scratch_free, scratch_bytes))
+            if args.exact:
+                # The existing live tree is already reflected in free space.
+                # Moving it to previous does not require another data copy.
+                device, block, free = filesystem(target.parent)
+                replacement_bytes = (scratch_bytes if block == scratch_block
+                                     else archive_allocation(source, target, block))
+                requirements.append((target.parent, device, free, replacement_bytes))
+            plans.append((target, staged, source))
+
+        check_capacity(requirements)
+        for target, staged, source in plans:
             staged.mkdir()
-            stage_archive(scratch / archive.name, target, staged)
+            stage_archive(source, target, staged)
             if not args.exact and target.exists():
                 for entry in staged.rglob("*"):
                     existing = target / entry.relative_to(staged)
                     if existing.exists() and existing.is_dir() != entry.is_dir():
                         raise ValueError(f"Archive conflicts with destination type: {existing}")
-            plans.append((target, staged))
             print(f"{'Replace' if args.exact else 'Overlay'} {target}", flush=True)
         subprocess.run(["pg_restore", "--list", str(verified_dump)], stdout=subprocess.DEVNULL, check=True)
         if args.dry_run:
@@ -183,7 +247,7 @@ def restore_locked(args, lock_fd):
 
         replacements = []
         if args.exact:
-            for target, staged in plans:
+            for target, staged, _ in plans:
                 recovery = Path(mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
                 replacement = recovery / "next"
                 shutil.copytree(staged, replacement)
@@ -200,7 +264,7 @@ def restore_locked(args, lock_fd):
                     target.rename(recovery / "previous")
                 (recovery / "next").rename(target)
         else:
-            for target, staged in plans:
+            for target, staged, _ in plans:
                 shutil.copytree(staged, target, dirs_exist_ok=True)
         print("Restore complete. Verify database and files before restarting services.")
 
