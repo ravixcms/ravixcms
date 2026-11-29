@@ -231,7 +231,8 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
     path = _backup_path(slug, f"{slug}/{name}")
     path.parent.mkdir(exist_ok=True, mode=0o700)
     try:
-        with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as zf:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in iter_files(source_dir):
                 zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
