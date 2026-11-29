@@ -7,6 +7,7 @@ from django.utils.translation import gettext
 import errno
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -28,6 +29,17 @@ def backup_dir() -> Path:
     if os.name == "posix":
         os.chmod(d, 0o700)
     return d
+
+
+def managed_child(root: Path, name: str) -> Path:
+    """Accept a single managed name and refuse aliases, links and escapes."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+\-]*", name):
+        raise UpdateError(gettext("Invalid managed backup or theme path."))
+    base = root.resolve()
+    path = base / name
+    if path.is_symlink() or path.resolve().parent != base:
+        raise UpdateError(gettext("Invalid managed backup or theme path."))
+    return path
 
 
 def sha256_file(path: Path) -> str:
@@ -68,28 +80,54 @@ class SqliteBackend:
 
 
 class PostgresBackend:
-    """pg_dump -Fc / pg_restore --clean. در این محیط آزمایش واقعی نشده (docs/upgrade.md)؛ ابزارها باید روی سرور نصب باشند."""
+    """Use the installed PostgreSQL clients and restore in one database transaction."""
 
     name = "postgres"
 
     def __init__(self):
         s = connection.settings_dict
-        self.args = ["-h", str(s.get("HOST") or "localhost"), "-p", str(s.get("PORT") or 5432), "-U", str(s.get("USER") or ""), "-d", str(s["NAME"])]
+        try:
+            port = int(s.get("PORT") or 5432)
+        except (TypeError, ValueError):
+            raise UpdateError(gettext("Invalid PostgreSQL port.")) from None
+        if not 1 <= port <= 65535:
+            raise UpdateError(gettext("Invalid PostgreSQL port."))
+        self.args = [f"--host={s.get('HOST') or 'localhost'}", f"--port={port}",
+                     f"--username={s.get('USER') or ''}", f"--dbname={s['NAME']}"]
         self.env = {**os.environ, "PGPASSWORD": str(s.get("PASSWORD") or "")}
 
-    def _run(self, cmd, what):
-        if shutil.which(cmd[0]) is None:
-            raise UpdateError((gettext("The %(cmd)s tool is not installed on the server; %(what)s was not possible.") % {"cmd": cmd[0], "what": what}))
-        r = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=3600)
+    def _run(self, tool, options, what, *, stdin=None, stdout=None):
+        trusted_path = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+        executable = shutil.which(tool, path=trusted_path)
+        if executable is None:
+            raise UpdateError((gettext("The %(cmd)s tool is not installed on the server; %(what)s was not possible.") % {"cmd": tool, "what": what}))
+        r = subprocess.run([os.path.abspath(executable), *options, *self.args], env=self.env,
+                           stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=3600)
         if r.returncode != 0:
             raise UpdateError((gettext("%(what)s failed: %(sanitize)s") % {"what": what, "sanitize": sanitize(r.stderr, 500)}))
 
     def backup(self, dest: Path):
-        self._run(["pg_dump", "-Fc", "-f", str(dest), *self.args], gettext("Database backup"))
+        dest = self._backup_file(dest)
+        with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            self._run("pg_dump", ["--format=custom"], gettext("Database backup"), stdout=stream)
 
     def restore(self, src: Path):
+        src = self._backup_file(src)
+        if not src.is_file():
+            raise UpdateError(gettext("Invalid PostgreSQL backup path."))
         connection.close()
-        self._run(["pg_restore", "--clean", "--if-exists", "--no-owner", *self.args, str(src)], gettext("Database restore"))
+        with src.open("rb") as stream:
+            self._run("pg_restore", ["--clean", "--if-exists", "--no-owner",
+                                     "--exit-on-error", "--single-transaction"],
+                      gettext("Database restore"), stdin=stream)
+
+    @staticmethod
+    def _backup_file(path: Path) -> Path:
+        base = backup_dir().resolve()
+        directory = managed_child(base, path.parent.name)
+        if directory != path.parent.absolute() or path.name != "db.dump":
+            raise UpdateError(gettext("Invalid PostgreSQL backup path."))
+        return managed_child(directory, path.name)
 
 
 class MysqlBackend:
@@ -217,11 +255,12 @@ def make_dir_archive(src: Path, dest: Path):
 def create_dir_backup(label: str, src: Path) -> dict:
     """پشتیبان فقط-فایل از یک پوشه (برای قالب‌ها که مهاجرت دیتابیس ندارند)."""
     base = backup_dir()
-    d = base / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    d = managed_child(base, f"{stamp}-{label}")
     n = 1
     while d.exists():
         n += 1
-        d = base / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}-{n}"
+        d = managed_child(base, f"{stamp}-{label}-{n}")
     d.mkdir(mode=0o700)
     arch = d / "files.tar.gz"
     make_dir_archive(src, arch)
@@ -263,11 +302,11 @@ def create_backup(label: str, root: Path, db_backend=None, extra: tuple = ()) ->
     ensure_space(root, backend, extra)
     base = backup_dir()
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    d = base / f"{stamp}-{label}"
+    d = managed_child(base, f"{stamp}-{label}")
     n = 1
     while d.exists():
         n += 1
-        d = base / f"{stamp}-{label}-{n}"
+        d = managed_child(base, f"{stamp}-{label}-{n}")
     d.mkdir(mode=0o700)
     db_file = d / ("db.sqlite3" if backend.name == "sqlite" else "db.dump")
     arch = d / "files.tar.gz"
@@ -295,18 +334,19 @@ def create_backup(label: str, root: Path, db_backend=None, extra: tuple = ()) ->
 
 
 def verify_backup(info: dict) -> Path:
-    d = backup_dir() / info["dir"]
-    for key, sha in (("db_file", "db_sha256"), ("files_archive", "files_sha256")):
-        if key not in info:
-            continue
-        f = d / info[key]
-        if not f.is_file() or sha256_file(f) != info[sha]:
+    d = managed_child(backup_dir(), info.get("dir"))
+    fields = [("files_archive", "files_sha256")]
+    if info.get("backend") != "none":
+        fields.append(("db_file", "db_sha256"))
+    for key, sha in fields:
+        f = managed_child(d, info.get(key))
+        if not f.is_file() or sha256_file(f) != info.get(sha):
             raise UpdateError((gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": info[key]}))
     return d
 
 
 def prune(keep: int):
     base = backup_dir()
-    dirs = sorted((p for p in base.iterdir() if p.is_dir()), key=lambda p: p.name)
+    dirs = sorted((p for p in base.iterdir() if not p.is_symlink() and p.is_dir()), key=lambda p: p.name)
     for old in dirs[: max(len(dirs) - max(keep, 1), 0)]:
         shutil.rmtree(old, ignore_errors=True)
