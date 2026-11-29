@@ -1,5 +1,6 @@
 """Every editor endpoint checks the session, the capability, the object permission, CSRF and the content type."""
 import json
+from unittest.mock import patch
 
 from django.test import Client, override_settings
 from django.urls import reverse
@@ -89,6 +90,16 @@ class AccessTests(StudioBase):
         self.assertEqual(r.status_code, 400)
         r = c.post(reverse("studio:api_draft", args=[doc.pk]), "[1]", content_type="application/json")
         self.assertEqual(r.status_code, 400)
+
+    @override_settings(DEBUG=False)
+    def test_unexpected_service_error_is_not_returned_as_input_validation(self):
+        doc = self.document_for()
+        client = Client(raise_request_exception=False)
+        client.force_login(self.admin)
+        with patch.object(services, "validate_for", side_effect=ValueError("private synthetic diagnostic")):
+            response = jpost(client, self.urls(doc)["render"], {"document": simple_doc()})
+        self.assertEqual(response.status_code, 500)
+        self.assertNotContains(response, "private synthetic diagnostic", status_code=500)
 
     def test_oversized_bodies_are_refused(self):
         doc = self.document_for()
