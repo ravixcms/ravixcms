@@ -211,6 +211,28 @@ jobs:
       - run: python scripts/e2e_backup_restore.py
       - run: python scripts/e2e_updater.py
 
+  restore-ubuntu-2204:
+    name: Restore (Ubuntu 22.04, system Python 3.10)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: PostgreSQL restore through the system Python
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" ubuntu:22.04 bash -ec '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends python3 postgresql
+            . /etc/os-release
+            test "$ID:$VERSION_ID" = ubuntu:22.04
+            mkdir -p /tmp/ravix-test
+            cp -r /src/deploy /tmp/ravix-test/
+            mkdir /tmp/ravix-test/scripts
+            cp /src/scripts/e2e_restore_python310.py /tmp/ravix-test/scripts/
+            chmod -R a+rX /tmp/ravix-test
+            cd /tmp/ravix-test
+            runuser -u postgres -- pg_virtualenv /usr/bin/python3 scripts/e2e_restore_python310.py
+          '
+
   hash-lock:
     name: "قفل هش‌دار روی پایتون ${{ matrix.python }} (نصب تمیز با --require-hashes)"
     runs-on: ubuntu-24.04
