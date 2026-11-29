@@ -5,6 +5,7 @@ import time
 
 from django.conf import settings
 from django.core.cache import caches
+from django.core.cache.backends.redis import RedisCache
 
 from apps.core.clientip import client_ip as _client_ip
 
@@ -97,8 +98,13 @@ def _bump_on(c, key: str, ttl: int = COUNT_SECONDS) -> int:
         return 1
 
 
-def increment_counter(key: str, ttl: int) -> int:
+def increment_counter(key: str, ttl: int, *, primary_only=False) -> int:
     """Increment an expiring counter using the project's throttle cache fallback."""
+    if primary_only:
+        primary = caches["default"]
+        if not isinstance(primary, RedisCache):
+            raise RuntimeError("API rate limiting requires Redis in primary-only mode.")
+        return _bump_on(primary, key, ttl)
     return _with_cache(lambda cache: _bump_on(cache, key, ttl), api_counter=True)
 
 

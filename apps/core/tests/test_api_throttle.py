@@ -16,6 +16,7 @@ class ApiThrottleTests(TestCase):
     def setUp(self):
         cache.clear()
         self.addCleanup(cache.clear)
+        self.enterContext(patch("apps.core.api_throttle._failure_warnings", {}))
         self.enterContext(patch("apps.core.api_throttle.time", return_value=121))
 
     def test_public_limit_uses_trusted_identity_and_resets(self):
@@ -102,3 +103,39 @@ class ApiThrottleTests(TestCase):
         for _ in range(3):
             self.assertEqual(self.client.get(url).status_code, 200)
         self.assertEqual(self.client.get(url).status_code, 429)
+
+    @override_settings(RAVIX_API_CACHE_FAILURE_POLICY="unavailable")
+    def test_unavailable_policy_rejects_non_redis_without_database_fallback(self):
+        with patch("apps.accounts.throttle._fallback_cache") as fallback:
+            response = self.client.get(reverse("api:site"))
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("Retry-After", response)
+        fallback.assert_not_called()
+
+    @override_settings(RAVIX_API_CACHE_FAILURE_POLICY="unavailable")
+    def test_unknown_ip_is_rejected_without_affecting_authenticated_requests(self):
+        url = reverse("api:site")
+        with patch("apps.core.api_throttle.increment_counter", return_value=1) as counter:
+            self.assertEqual(self.client.get(url, REMOTE_ADDR="invalid").status_code, 503)
+            counter.assert_not_called()
+            self.client.force_login(make_user("known-user"))
+            self.assertEqual(self.client.get(url, REMOTE_ADDR="invalid").status_code, 200)
+            self.assertTrue(counter.call_args.kwargs["primary_only"])
+
+    @override_settings(RAVIX_API_CACHE_FAILURE_POLICY="unavailable")
+    def test_outage_returns_503_and_healthy_primary_retains_429_semantics(self):
+        from django.core.cache.backends.redis import RedisCache
+
+        primary = self.enterContext(patch("apps.accounts.throttle.caches"))["default"]
+        primary.__class__ = RedisCache
+        primary.incr.side_effect = [OSError("synthetic diagnostic"), 1, 3]
+        url = reverse("api:site")
+        with patch("apps.accounts.throttle._fallback_cache") as fallback:
+            unavailable = self.client.get(url)
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertNotContains(unavailable, "synthetic diagnostic", status_code=503)
+            self.assertEqual(self.client.get(url).status_code, 200)
+            limited = self.client.get(url)
+        fallback.assert_not_called()
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited["Retry-After"], "59")

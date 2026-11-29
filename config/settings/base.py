@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from apps.core import official
@@ -399,6 +400,9 @@ RAVIX_API_RATE_LIMITS = {
     "admin": env_int("RAVIX_API_ADMIN_PER_MINUTE", 120),
     "write": env_int("RAVIX_API_WRITE_PER_MINUTE", 30),
 }
+RAVIX_API_CACHE_FAILURE_POLICY = env("RAVIX_API_CACHE_FAILURE_POLICY", "available").strip().lower()
+if RAVIX_API_CACHE_FAILURE_POLICY not in {"available", "unavailable"}:
+    raise ImproperlyConfigured("RAVIX_API_CACHE_FAILURE_POLICY must be available or unavailable.")
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.SessionAuthentication",
