@@ -45,6 +45,22 @@ class SecurityBoundaryTests(SimpleTestCase):
             with self.assertRaises(UpdateError):
                 backup.verify_backup({"dir": "alias"})
 
+    def test_files_only_metadata_cannot_skip_verification_of_a_database_file(self):
+        with tempfile.TemporaryDirectory() as tmp, self.settings(RAVIX_UPDATE_BACKUP_DIR=tmp):
+            folder = Path(tmp) / "sample"
+            folder.mkdir()
+            archive = folder / "files.tar.gz"
+            archive.write_bytes(b"files")
+            (folder / "db.dump").write_bytes(b"database")
+            with self.assertRaises(UpdateError):
+                backup.verify_backup({
+                    "dir": folder.name,
+                    "backend": "none",
+                    "files_archive": archive.name,
+                    "files_sha256": backup.sha256_file(archive),
+                    "db_file": "db.dump",
+                })
+
     def test_bundle_rejects_ambiguous_names_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = io.BytesIO()

@@ -336,7 +336,7 @@ def create_backup(label: str, root: Path, db_backend=None, extra: tuple = ()) ->
 def verify_backup(info: dict) -> Path:
     d = managed_child(backup_dir(), info.get("dir"))
     fields = [("files_archive", "files_sha256")]
-    if info.get("backend") != "none":
+    if info.get("backend") != "none" or "db_file" in info:
         fields.append(("db_file", "db_sha256"))
     for key, sha in fields:
         f = managed_child(d, info.get(key))
