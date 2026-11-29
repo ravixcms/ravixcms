@@ -7,6 +7,7 @@ from . import services
 
 
 class DashboardStatsAPIView(APIView):
+    ravix_rate_scope = "admin"
     permission_classes = [HasCapability]
     required_capability = "dashboard.stats"
 

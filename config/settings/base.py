@@ -391,6 +391,14 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 # ---------------------------------------------------------------------------
 # Django REST Framework
 # ---------------------------------------------------------------------------
+# Budgets per 60-second window; 0 disables the corresponding policy.
+RAVIX_API_RATE_LIMITS = {
+    "public": env_int("RAVIX_API_PUBLIC_PER_MINUTE", 180),
+    "public_authenticated": env_int("RAVIX_API_PUBLIC_AUTH_PER_MINUTE", 600),
+    "account": env_int("RAVIX_API_ACCOUNT_PER_MINUTE", 120),
+    "admin": env_int("RAVIX_API_ADMIN_PER_MINUTE", 120),
+    "write": env_int("RAVIX_API_WRITE_PER_MINUTE", 30),
+}
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.SessionAuthentication",
@@ -398,6 +406,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "DEFAULT_THROTTLE_CLASSES": ["apps.core.api_throttle.ApiRateThrottle"],
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
     ],
