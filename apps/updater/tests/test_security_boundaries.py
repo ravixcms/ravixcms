@@ -8,11 +8,17 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from apps.updater import backup, package, work
+from apps.updater import backup, logs, package, work
 from apps.updater.errors import UpdateError
 
 
 class SecurityBoundaryTests(SimpleTestCase):
+    def test_log_redaction_preserves_unicode_and_bounds_output_after_redacting(self):
+        message = "خطا: postgres://کاربر:sample-secret@db/site"
+        self.assertEqual(logs.sanitize(message), "خطا: postgres://کاربر:***@db/site")
+        self.assertNotIn("sample", logs.sanitize(message, limit=35))
+        self.assertEqual(logs.sanitize("x" * 4096, limit=5).splitlines()[0], "xxxxx")
+
     def test_postgres_tools_receive_archive_streams_and_restore_atomically(self):
         with tempfile.TemporaryDirectory() as tmp, self.settings(RAVIX_UPDATE_BACKUP_DIR=tmp):
             folder = Path(tmp) / "sample"

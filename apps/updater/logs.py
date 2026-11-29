@@ -7,7 +7,8 @@ from django.conf import settings
 
 PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
 SENSITIVE_ENV = re.compile(r"(KEY|SECRET|PASSWORD|PASSWD|TOKEN|CREDENTIAL|DATABASE_URL)", re.I)
-URL_PASSWORD = re.compile(r"(\w+://[^:/\s@]+:)[^@\s]+(@)")
+URL_CREDENTIAL_FIELD = re.compile(r"(?<![^@\s])[^@\s]+(?=@)")
+URL_CREDENTIAL_PREFIX = re.compile(r"(?<!\w)\w+://[^:/\s@]+:")
 
 
 def _secret_values() -> list[str]:
@@ -22,10 +23,18 @@ def _secret_values() -> list[str]:
     return sorted((v for v in vals if len(v) >= 6), key=len, reverse=True)
 
 
+def _redact_url_field(match: re.Match) -> str:
+    field = match.group()
+    prefix = URL_CREDENTIAL_PREFIX.search(field)
+    if prefix and prefix.end() < len(field):
+        return field[:prefix.end()] + "***"
+    return field
+
+
 def sanitize(text, limit: int = 4000) -> str:
     text = str(text or "")
     text = PEM.sub(gettext("[private key removed]"), text)
-    text = URL_PASSWORD.sub(r"\1***\2", text)
+    text = URL_CREDENTIAL_FIELD.sub(_redact_url_field, text)
     for secret in _secret_values():
         text = text.replace(secret, "***")
     if len(text) > limit:
