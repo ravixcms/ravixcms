@@ -202,13 +202,17 @@ python manage.py plugin_makemigrations my_plugin    # فقط DEBUG: ساخت م�
 | `comments.before_save` | filter | `fn(data, api, *, post_id, request)` ← dict | بررسی دیدگاه پیش از ذخیره (مثلاً ضداسپم خارجی). `data` شامل `author_name, author_email, body, status, ip, parent_id` است |
 | `comments.created` | action | `fn(api, *, comment_id, post_id, status, request)` | پس از ثبت دیدگاه عمومی |
 | `shop.order_status_changed` | action | `fn(api, *, order_id, number, old_status, new_status, phone, language, text)` | پس از تغییر وضعیت سفارش فروشگاه (hook پیامک) |
-| `shop.low_stock` | action | `fn(api, *, kind, object_id, product_id, name, sku, stock, threshold)` | وقتی موجودی یک محصول یا تنوع به آستانهٔ کمبود می‌رسد (`kind`: `product` یا `variant`)؛ برای هر مورد یک بار، نه با هر فروش بعدی |
+| `shop.low_stock` | action | `fn(api, *, kind, object_id, product_id, name, sku, stock, threshold)` | وقتی موجودی از بالای آستانه به آستانه یا پایین‌تر می‌رسد، یا به صفر می‌رسد (`kind`: `product` یا `variant`) |
 | `comments.status_changed` | action | `fn(api, *, comment_id, old, new, request)` | پس از تغییر وضعیت توسط مدیر (تأیید، اسپم، زباله، …) |
 
 خروجی `comments.before_save` فقط کلید `status` را می‌تواند تغییر دهد و فقط به `pending` یا `spam`؛ افزونه نمی‌تواند دیدگاه را خودکار تأیید کند یا متن را عوض کند.
 
 خروجی `public.seo` تنها این کلیدها را می‌تواند تغییر دهد: `title, description, canonical, robots, og_type, og_image`؛ بقیه نادیده گرفته می‌شود.
-خطای hook ثبت می‌شود و مقدار قبلی حفظ می‌شود (صفحهٔ سایت نمی‌افتد). hookهای جدید با افزودن یک سطر در `hooks_registry.py` و یک `apply_filter/run_action` در هسته اضافه می‌شوند.
+خطای هر handler ثبت می‌شود و اجرای handlerهای بعدی ادامه می‌یابد. در filter، مقدار قبلی پس از خطا حفظ می‌شود.
+hookهای جدید با افزودن یک سطر در `hooks_registry.py` و فراخوانی dispatcher در هسته اضافه می‌شوند.
+در `run_action("event", **payload)` نام رویداد را positional بدهید تا کلید `name` در payload به handler برسد.
+شکل قدیمی `run_action(name="event", **payload)` برای payload بدون کلید `name` همچنان معتبر است.
+در `apply_filter("event", value, **payload)`، کلیدهای `name` و `value` برای خود dispatcher رزرو شده‌اند.
 
 ## خطا، گزارش و غیرفعال‌سازی خودکار
 

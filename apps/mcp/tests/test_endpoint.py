@@ -121,6 +121,8 @@ class AccessTests(McpTestCase):
         self.assertEqual((batch.status_code, batch.json()["error"]["code"]), (400, -32600))
 
     def test_calls_are_rate_limited_per_connection(self):
+        clock = self.enterContext(mock.patch("apps.mcp.ratelimit.time"))
+        clock.time.return_value = 121
         data = self.connect()
         McpSettings.objects.update(rate_per_minute=10)
         codes = [self.rpc(data["access_token"], "tools/list").status_code for _ in range(12)]
@@ -130,6 +132,8 @@ class AccessTests(McpTestCase):
         self.assertIn("Retry-After", resp)
         other = self.connect()
         self.assertEqual(self.rpc(other["access_token"], "tools/list").status_code, 200)  # another connection has its own allowance
+        clock.time.return_value = 180
+        self.assertEqual(self.rpc(data["access_token"], "tools/list").status_code, 200)
 
     def test_a_person_cannot_use_somebody_elses_connection(self):
         a, b = make_user(Role.ADMIN), make_user(Role.ADMIN)
