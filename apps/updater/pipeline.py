@@ -594,7 +594,7 @@ def _auto_rollback(run, holder, root, old_dir, work, backend, swapped, db_touche
             problems.append((gettext("Database restore: %(sanitize)s") % {"sanitize": sanitize(exc)}))
             step(run, "rollback_db", False, str(exc))
     done_files = False
-    if swapped or old_dir.exists():
+    if old_dir.is_dir():
         try:
             entries = [e for e in package.CORE_ENTRIES if (old_dir / e).exists() or (root / e).exists()]
             for e in entries:
@@ -606,7 +606,7 @@ def _auto_rollback(run, holder, root, old_dir, work, backend, swapped, db_touche
                         cur.unlink()
                     cur.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(old_dir / e, cur)
-            done_files = True
+            done_files = versions.disk_version(root) == run.from_version
         except Exception as exc:  # noqa: BLE001
             problems.append((gettext("Restoring files from the set-aside version: %(sanitize)s") % {"sanitize": sanitize(exc)}))
     if swapped and not done_files:
@@ -699,11 +699,13 @@ def recover_run(run_id: int, *, db_backend=None, root: Path | None = None, lifec
         return run
     except UpdateBusy:
         raise
-    except UpdateError as exc:
+    except (UpdateError, OSError) as exc:
         step(run, "recover_failed", False, sanitize(exc))
         run.recovery = recovery_text(run)
         run.status = UpdateRun.Status.NEEDS_RECOVERY
         safe_save(run)
+        if isinstance(exc, OSError):
+            raise UpdateError(sanitize(exc)) from None
         raise
     finally:
         if work:

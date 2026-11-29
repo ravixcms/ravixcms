@@ -525,6 +525,18 @@ class RecoveryTests(UpdaterCase):
         self.assertEqual(self.db.restores, 1)
         self.assertEqual(UpdateLock.objects.count(), 0)
 
+    def test_recovery_records_a_filesystem_failure_and_keeps_the_backup(self):
+        run = self.interrupted_run(db_touched=True)
+        with mock.patch.object(pipeline, "swap_entries", side_effect=OSError("filesystem unavailable")):
+            with self.assertRaisesMessage(UpdateError, "filesystem unavailable"):
+                pipeline.recover_run(run.pk, db_backend=self.db, root=self.root)
+        run.refresh_from_db()
+        self.assertEqual(run.status, UpdateRun.Status.NEEDS_RECOVERY)
+        self.assertTrue(any(step["name"] == "recover_failed" and not step["ok"] for step in run.steps))
+        done = pipeline.recover_run(run.pk, db_backend=self.db, root=self.root)
+        self.assertEqual(done.status, UpdateRun.Status.ROLLED_BACK)
+        self.assertEqual(self.disk(), SITE_VERSION)
+
     def test_recovery_leaves_the_database_alone_when_migrations_never_started(self):
         run = self.interrupted_run(db_touched=False)
         pipeline.recover_run(run.pk, db_backend=self.db, root=self.root)
