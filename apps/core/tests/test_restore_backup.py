@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -125,3 +126,37 @@ class RestoreBackupTests(TestCase):
         self.assertEqual((recovery / "previous" / "changed").read_bytes(), b"after backup")
         self.assertEqual((recovery / "next" / "changed").read_bytes(), b"from backup")
         self.assertFalse(self.media.exists())
+
+    def test_concurrent_processes_are_rejected_across_targets_and_preview_still_works(self):
+        if sys.platform != "linux":
+            self.skipTest("Linux abstract namespace lock")
+        code = (
+            "from deploy.restore_backup import restore_lock; "
+            "from contextlib import ExitStack; "
+            "s = ExitStack(); s.enter_context(restore_lock()); print('locked', flush=True); input()"
+        )
+        # The mock patches subprocess.run globally, so start an actual holder with Popen.
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+                for database, destination in (("synthetic_restore", "another-media"),
+                                              ("different_db", self.media / "nested")):
+                    with self.subTest(database=database, destination=destination), patch.dict(
+                        os.environ, {"PGDATABASE": database,
+                                     "RAVIX_RESTORE_MEDIA": str(self.root / destination)}
+                    ):
+                        self.assertEqual(self.run_restore(), 2)
+                self.pg.assert_not_called()
+                self.assertEqual(self.run_restore("--dry-run"), 0)
+                self.assertEqual(self.pg.call_count, 1)
+            finally:
+                holder.terminate()
+                holder.wait(timeout=10)
+        self.assertEqual(self.run_restore(), 0)
+
+    def test_destructive_child_inherits_lock_and_failure_releases_it(self):
+        self.pg.side_effect = [None, subprocess.CalledProcessError(1, "pg_restore"), None, None]
+        self.assertEqual(self.run_restore(), 2)
+        self.assertEqual(len(self.pg.call_args.kwargs["pass_fds"]), 1)
+        self.assertEqual(self.run_restore(), 0)

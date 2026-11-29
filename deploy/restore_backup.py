@@ -1,11 +1,14 @@
 """Validate and restore PostgreSQL backup sets produced by deploy/backup.sh."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import errno
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -125,7 +128,26 @@ def stage_archive(archive, target, staged):
         raise ValueError(f"Missing root directory in {archive.name}")
 
 
+@contextmanager
+def restore_lock():
+    # A single Linux abstract socket covers every database and destination on
+    # this network namespace. There is no pathname or stale file to replace.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+        try:
+            lock.bind("\0ravix-postgres-restore-v1")
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise ValueError("Another Ravix restore is active in this network namespace.") from exc
+            raise
+        yield lock.fileno()
+
+
 def restore(args):
+    with (nullcontext() if args.dry_run else restore_lock()) as lock_fd:
+        restore_locked(args, lock_fd)
+
+
+def restore_locked(args, lock_fd):
     dump = args.dump.absolute()
     protected = [Path(os.environ[name]).resolve() for name in PROTECTED_ENV if os.environ.get(name)]
     protected.append(dump.parent.resolve())
@@ -170,7 +192,8 @@ def restore(args):
                 print(f"Recovery directory for {target}: {recovery}", flush=True)
 
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--exit-on-error",
-                        "--single-transaction", "--dbname", os.environ["PGDATABASE"], str(verified_dump)], check=True)
+                        "--single-transaction", "--dbname", os.environ["PGDATABASE"], str(verified_dump)],
+                       check=True, pass_fds=(lock_fd,))
         if args.exact:
             for target, recovery in replacements:
                 if target.exists():
