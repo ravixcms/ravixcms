@@ -3075,12 +3075,8 @@ msgid "Install token"
 msgstr "Token de instalación"
 
 #: apps/installer/forms.py
-msgid ""
-"It is printed in the service log; or run: python manage.py "
-"ravix_install_token"
-msgstr ""
-"Se imprime en el registro del servicio; o ejecuta: python manage.py "
-"ravix_install_token"
+msgid "To retrieve it, run: python manage.py ravix_install_token"
+msgstr "Para obtener el token, ejecuta: python manage.py ravix_install_token"
 
 #: apps/installer/forms.py
 msgid "Superadmin username"
@@ -14860,3 +14856,39 @@ msgstr "Guía de actualización"
 
 msgid "The server still runs the previous version of this plugin. Restart the server (for example: sudo systemctl restart ravix), then try again."
 msgstr "El servidor todavía ejecuta la versión anterior de este plugin. Reinicie el servidor (por ejemplo: sudo systemctl restart ravix) e inténtelo de nuevo."
+
+#: apps/plugins/installer.py
+msgid "The backup file already exists."
+msgstr "El archivo de copia de seguridad ya existe."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL backup path."
+msgstr "La ruta de la copia de seguridad de PostgreSQL no es válida."
+
+#: apps/updater/backup.py
+msgid "Invalid managed backup or theme path."
+msgstr "La ruta de la copia de seguridad o del tema gestionado no es válida."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL port."
+msgstr "El puerto de PostgreSQL no es válido."
+
+#: apps/updater/package.py
+msgid "Conflicting file names in package."
+msgstr "Hay nombres de archivo en conflicto en el paquete."
+
+#: apps/updater/pipeline.py
+msgid "Invalid theme identifier."
+msgstr "El identificador del tema no es válido."
+
+#: apps/updater/pipeline.py
+msgid "The installed theme path is invalid."
+msgstr "La ruta del tema instalado no es válida."
+
+#: apps/updater/work.py
+msgid "Duplicate file name in update bundle."
+msgstr "Hay un nombre de archivo duplicado en el paquete de actualización."
+
+#: apps/updater/work.py
+msgid "Invalid update bundle member."
+msgstr "El paquete de actualización contiene una entrada no válida."

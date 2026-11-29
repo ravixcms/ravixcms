@@ -3001,10 +3001,8 @@ msgid "Install token"
 msgstr "توکن نصب"
 
 #: apps/installer/forms.py
-msgid ""
-"It is printed in the service log; or run: python manage.py "
-"ravix_install_token"
-msgstr "در لاگ سرویس چاپ شده است؛ یا: python manage.py ravix_install_token"
+msgid "To retrieve it, run: python manage.py ravix_install_token"
+msgstr "برای دریافت توکن اجرا کنید: python manage.py ravix_install_token"
 
 #: apps/installer/forms.py
 msgid "Superadmin username"
@@ -14509,3 +14507,39 @@ msgstr "راهنمای به‌روزرسانی"
 
 msgid "The server still runs the previous version of this plugin. Restart the server (for example: sudo systemctl restart ravix), then try again."
 msgstr "سرور هنوز نسخهٔ قبلی این افزونه را اجرا می‌کند. سرور را ری‌استارت کنید (مثلاً: sudo systemctl restart ravix) و دوباره امتحان کنید."
+
+#: apps/plugins/installer.py
+msgid "The backup file already exists."
+msgstr "فایل پشتیبان از قبل وجود دارد."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL backup path."
+msgstr "مسیر پشتیبان PostgreSQL نامعتبر است."
+
+#: apps/updater/backup.py
+msgid "Invalid managed backup or theme path."
+msgstr "مسیر پشتیبان یا قالب مدیریت‌شده نامعتبر است."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL port."
+msgstr "درگاه PostgreSQL نامعتبر است."
+
+#: apps/updater/package.py
+msgid "Conflicting file names in package."
+msgstr "نام فایل‌ها در بسته با یکدیگر تداخل دارند."
+
+#: apps/updater/pipeline.py
+msgid "Invalid theme identifier."
+msgstr "شناسهٔ قالب نامعتبر است."
+
+#: apps/updater/pipeline.py
+msgid "The installed theme path is invalid."
+msgstr "مسیر قالب نصب‌شده نامعتبر است."
+
+#: apps/updater/work.py
+msgid "Duplicate file name in update bundle."
+msgstr "نام فایل در بستهٔ به‌روزرسانی تکراری است."
+
+#: apps/updater/work.py
+msgid "Invalid update bundle member."
+msgstr "یکی از فایل‌های بستهٔ به‌روزرسانی نامعتبر است."

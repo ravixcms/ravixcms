@@ -3047,12 +3047,8 @@ msgid "Install token"
 msgstr "Token de instalação"
 
 #: apps/installer/forms.py
-msgid ""
-"It is printed in the service log; or run: python manage.py "
-"ravix_install_token"
-msgstr ""
-"Ele é impresso no log do serviço; ou execute: python manage.py "
-"ravix_install_token"
+msgid "To retrieve it, run: python manage.py ravix_install_token"
+msgstr "Para obter o token, execute: python manage.py ravix_install_token"
 
 #: apps/installer/forms.py
 msgid "Superadmin username"
@@ -14788,3 +14784,39 @@ msgstr "Guia de atualização"
 
 msgid "The server still runs the previous version of this plugin. Restart the server (for example: sudo systemctl restart ravix), then try again."
 msgstr "O servidor ainda executa a versão anterior deste plugin. Reinicie o servidor (por exemplo: sudo systemctl restart ravix) e tente de novo."
+
+#: apps/plugins/installer.py
+msgid "The backup file already exists."
+msgstr "O arquivo de backup já existe."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL backup path."
+msgstr "O caminho do backup do PostgreSQL é inválido."
+
+#: apps/updater/backup.py
+msgid "Invalid managed backup or theme path."
+msgstr "O caminho do backup ou do tema gerenciado é inválido."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL port."
+msgstr "A porta do PostgreSQL é inválida."
+
+#: apps/updater/package.py
+msgid "Conflicting file names in package."
+msgstr "Há nomes de arquivos conflitantes no pacote."
+
+#: apps/updater/pipeline.py
+msgid "Invalid theme identifier."
+msgstr "O identificador do tema é inválido."
+
+#: apps/updater/pipeline.py
+msgid "The installed theme path is invalid."
+msgstr "O caminho do tema instalado é inválido."
+
+#: apps/updater/work.py
+msgid "Duplicate file name in update bundle."
+msgstr "Há um nome de arquivo duplicado no pacote de atualização."
+
+#: apps/updater/work.py
+msgid "Invalid update bundle member."
+msgstr "O pacote de atualização contém uma entrada inválida."
