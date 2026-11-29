@@ -4,6 +4,7 @@ from apps.core.params import safe_id, safe_ids
 from django.db.models import Count, Q
 from django.shortcuts import redirect
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views import View
 from django.views.generic import ListView
 
@@ -62,7 +63,9 @@ class CommentBulkView(CapabilityRequiredMixin, View):
     def post(self, request):
         action = request.POST.get("action", "")
         back = request.POST.get("next", "")
-        target = back if back.startswith(reverse("comments:list")) and "//" not in back else reverse("comments:list")
+        target = reverse("comments:list")
+        if back.startswith(target) and "//" not in back and url_has_allowed_host_and_scheme(back, allowed_hosts=set()):
+            target = back
         if action == "empty_trash":
             qs = Comment.objects.filter(status=Comment.Status.TRASH)
         else:
