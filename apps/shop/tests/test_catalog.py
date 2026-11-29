@@ -406,6 +406,95 @@ class LowStockTests(CatalogCase):
         self.assertIn("Shirt", page)
 
 
+class LowStockHookTests(CatalogCase):
+    def install_probe(self):
+        import json
+        from importlib import import_module
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from apps.plugins import registry, services as plugin_services
+        from apps.plugins.integrity import fingerprint
+        from apps.plugins.tests.helpers import base_manifest
+
+        tmp = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(RAVIX_PLUGIN_DIRS=[tmp], RAVIX_PLUGINS_ENABLED=True, RAVIX_PLUGINS_SAFE_MODE=False))
+        registry.reset_for_tests()
+        self.addCleanup(registry.reset_for_tests)
+        root = Path(tmp) / "stock_probe"
+        root.mkdir()
+        manifest = base_manifest("stock_probe", admin_pages=[], public_routes=[], hooks=[
+            {"name": "shop.low_stock", "handler": "views:broken", "priority": 10},
+            {"name": "shop.low_stock", "handler": "views:record", "priority": 20},
+            {"name": "shop.low_stock", "handler": "views:second", "priority": 30},
+            {"name": "shop.order_status_changed", "handler": "views:status"},
+        ])
+        (root / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (root / "__init__.py").touch()
+        (root / "views.py").write_text("""
+calls = []
+statuses = []
+
+def broken(api, **payload):
+    raise RuntimeError("stock probe failure")
+
+def record(api, *, kind, object_id, product_id, name, sku, stock, threshold):
+    calls.append(("record", kind, object_id, product_id, name, sku, stock, threshold))
+
+def second(api, **payload):
+    calls.append(("second", payload["name"]))
+
+def status(api, **payload):
+    statuses.append(payload["number"])
+""", encoding="utf-8")
+        plugin_services.install("stock_probe", self.admin, fingerprint(root))
+        plugin_services.activate("stock_probe", self.admin)
+        return import_module(f"{registry.NAMESPACE}.stock_probe.views")
+
+    def order(self, product, variant=None):
+        client = Client()
+        data = {"product": product.pk}
+        if variant is not None:
+            data["variant"] = variant.pk
+        self.assertEqual(client.post("/en/shop/cart/add/", data).status_code, 302)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(client.post("/en/shop/checkout/", self.checkout_data()).status_code, 302)
+
+    def test_product_and_variant_handlers_receive_the_original_payload(self):
+        from apps.plugins.models import PluginEvent
+
+        probe = self.install_probe()
+        ShopSettings.objects.update_or_create(site=self.site, defaults={"low_stock_threshold": 4, "store_email": "owner@example.com"})
+        product = Product.objects.create(site=self.site, name="Pen", slug="pen", price=10, stock=5, sku="PEN")
+        variable = self.make_variable()
+        variant = self.add_variant(variable, ["Red", "S"], stock=5, sku="RS")
+        mail.outbox.clear()
+
+        self.order(product)
+        self.order(variant.product, variant)
+        self.order(product)  # already below the threshold
+        variant_name = f"Shirt ({variant.label})"
+        self.assertEqual(probe.calls, [
+            ("record", "product", product.pk, product.pk, "Pen", "PEN", 4, 4),
+            ("second", "Pen"),
+            ("record", "variant", variant.pk, variable.pk, variant_name, "RS", 4, 4),
+            ("second", variant_name),
+        ])
+        self.assertEqual(PluginEvent.objects.filter(slug="stock_probe", kind="error", message__contains="stock probe failure").count(), 2)
+        alerts = [message for message in mail.outbox if message.to == ["owner@example.com"]]
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("Pen", alerts[0].body)
+        self.assertIn(variant_name, alerts[1].body)
+
+    def test_keyword_dispatch_and_event_without_handler(self):
+        from apps.plugins.hooks import run_action
+
+        probe = self.install_probe()
+        run_action(name="shop.order_status_changed", number="TEST")
+        self.assertEqual(probe.statuses, ["TEST"])
+        self.assertIsNone(run_action("comments.created", comment_id=1))
+
+
 class TagTests(CatalogCase):
     def test_filter_search_and_page(self):
         a = Product.objects.create(site=self.site, name="Alpha", slug="alpha", price=10, stock=1, sku="AL-1")
