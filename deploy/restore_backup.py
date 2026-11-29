@@ -76,7 +76,10 @@ def verified_files(dump, archives, scratch):
             shutil.copyfile(source, copy)
             source = copy
         with source.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                checksum.update(chunk)
+            if checksum.hexdigest() != digest:
                 raise ValueError(f"هش پشتیبان نمی‌خواند: {name}")
     return scratch / dump.name
 
