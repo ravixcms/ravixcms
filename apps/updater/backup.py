@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import time
@@ -86,11 +87,10 @@ class PostgresBackend:
 
     def __init__(self):
         s = connection.settings_dict
-        try:
-            port = int(s.get("PORT") or 5432)
-        except (TypeError, ValueError):
-            raise UpdateError(gettext("Invalid PostgreSQL port.")) from None
-        if not 1 <= port <= 65535:
+        port = str(s.get("PORT") or 5432)
+        # libpq accepts a comma-separated port per host, with empty entries using its default.
+        if any(part and (not re.fullmatch(r"[0-9]{1,5}", part) or not 1 <= int(part) <= 65535)
+               for part in port.split(",")):
             raise UpdateError(gettext("Invalid PostgreSQL port."))
         self.args = [f"--host={s.get('HOST') or 'localhost'}", f"--port={port}",
                      f"--username={s.get('USER') or ''}", f"--dbname={s['NAME']}"]
@@ -116,7 +116,10 @@ class PostgresBackend:
         if not src.is_file():
             raise UpdateError(gettext("Invalid PostgreSQL backup path."))
         connection.close()
-        with src.open("rb") as stream:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(src, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise UpdateError(gettext("Invalid PostgreSQL backup path."))
             self._run("pg_restore", ["--clean", "--if-exists", "--no-owner",
                                      "--exit-on-error", "--single-transaction"],
                       gettext("Database restore"), stdin=stream)
@@ -238,7 +241,7 @@ def extract_archive(archive: Path, dest: Path) -> Path:
     with tarfile.open(archive, "r:gz") as tar:
         for m in tar.getmembers():
             tgt = (base / m.name).resolve()
-            if not (tgt == base or base in tgt.parents) or m.issym() or m.islnk() or m.isdev():
+            if not (tgt == base or base in tgt.parents) or not (m.isfile() or m.isdir()):
                 raise UpdateError(gettext("The backup archive is unsafe; the restore was not performed."))
         tar.extractall(dest)  # noqa: S202  # nosec B202
     return base

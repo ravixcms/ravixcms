@@ -1,5 +1,6 @@
 import io
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -36,6 +37,28 @@ class SecurityBoundaryTests(SimpleTestCase):
             ), patch.object(backup.connection, "close"):
                 backend.backup(archive)
                 backend.restore(archive)
+
+    def test_postgres_preserves_a_port_list_as_one_option(self):
+        config = {"HOST": "db1,db2", "PORT": "5432,5433", "NAME": "site"}
+        with patch.object(backup.connection, "settings_dict", config):
+            backend = backup.PostgresBackend()
+        self.assertIn("--host=db1,db2", backend.args)
+        self.assertIn("--port=5432,5433", backend.args)
+
+    def test_restore_archive_rejects_non_file_members_before_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "files.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                regular = tarfile.TarInfo("regular")
+                tar.addfile(regular)
+                special = tarfile.TarInfo("unsupported-member")
+                special.type = b"V"
+                tar.addfile(special)
+            dest = root / "dest"
+            with self.assertRaises(UpdateError):
+                backup.extract_archive(archive, dest)
+            self.assertEqual(list(dest.iterdir()), [])
 
     def test_backup_metadata_requires_a_real_managed_directory(self):
         with tempfile.TemporaryDirectory() as tmp, self.settings(RAVIX_UPDATE_BACKUP_DIR=tmp):
