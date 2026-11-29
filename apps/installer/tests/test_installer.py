@@ -136,7 +136,7 @@ class TokenTests(InstallerBase):
                 value = token.expected_token()
             self.assertTrue(self.tok_file.exists())
             self.assertEqual(stat.S_IMODE(self.tok_file.stat().st_mode), 0o600)
-            self.assertIn(value, cm.output[0])
+            self.assertNotIn(value, cm.output[0])
             self.assertEqual(token.expected_token(), value)  # پایدار
             self.assertTrue(token.check_token(value))
             self.assertFalse(token.check_token("nope"))
