@@ -327,6 +327,8 @@ RAVIX_PLUGINS_ALLOW_UNSIGNED = env_bool("RAVIX_PLUGINS_ALLOW_UNSIGNED", False)  
 RAVIX_TRUSTED_PUBLIC_KEYS = env_list("RAVIX_TRUSTED_PUBLIC_KEYS")  # «برچسب:دامنه:کلید_عمومی_base64» (دامنه: plugin، core یا plugin+core)؛ بدون دامنه = هر دو (قدیمی، با هشدار preflight). کلیدهای بیشتر در پنل (مدیرکل)
 # پیش‌فرض‌ها از apps/core/official.py می‌آیند و با متغیر محیطی عوض می‌شوند؛ مقدار خالیِ صریح (RAVIX_OFFICIAL_REGISTRY_URL=) آن را خاموش می‌کند.
 RAVIX_OFFICIAL_REGISTRY_URL = env("RAVIX_OFFICIAL_REGISTRY_URL", official.OFFICIAL_REGISTRY_URL).strip().rstrip("/")  # خالی: مخزن همین نمونه (اگر روشن باشد)
+RAVIX_REGISTRY_PRIVATE_NETWORKS = env_list("RAVIX_REGISTRY_PRIVATE_NETWORKS")
+RAVIX_REGISTRY_CONNECT_PROXY = env("RAVIX_REGISTRY_CONNECT_PROXY", "").strip()
 RAVIX_REVOKED_KEY_IDS = [k.lower() for k in env_list("RAVIX_REVOKED_KEY_IDS")]  # شناسهٔ کلیدهای ابطال‌شده (افزون بر official.REVOKED_KEY_IDS)
 RAVIX_PLUGINS_ENABLED = env_bool("RAVIX_PLUGINS_ENABLED", True)  # false: سیستم افزونه کاملاً خاموش
 # حالت امن (بازیابی): کد هیچ افزونه‌ای بارگذاری یا اجرا نمی‌شود؛ پنل و مدیریت افزونه‌ها کار می‌کند.
