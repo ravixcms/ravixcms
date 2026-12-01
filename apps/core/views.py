@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from django.conf import settings
 from django.utils.translation import gettext
 from django.contrib import messages
@@ -188,7 +190,7 @@ def csrf_failure(request, reason=""):
     )
 
 
-@csrf_exempt  # only changes the visitor's own UI-language preference; public pages carry no CSRF token (they may be cached)
+@csrf_exempt  # Cached and third-party theme forms omit tokens. Require the exact request origin below.
 def set_language(request):
     """POST ``language`` (+ optional ``next``): remember the UI language in a cookie and, for a signed-in user, in the
     profile; then redirect back (with the URL translated to the new language prefix on the public site)."""
@@ -196,6 +198,18 @@ def set_language(request):
 
     if request.method != "POST":
         return HttpResponseNotAllowed(["POST"])
+    expected_origin = f"{request.scheme}://{request.get_host()}"
+    origin = request.headers.get("Origin")
+    same_origin_navigation = origin in (None, "null") and request.headers.get("Sec-Fetch-Site") == "same-origin"
+    if origin is None and not same_origin_navigation:
+        try:
+            referer = urlsplit(request.headers.get("Referer", ""))
+            origin = f"{referer.scheme}://{referer.netloc}"
+        except ValueError:
+            origin = ""
+    if origin != expected_origin and not same_origin_navigation:
+        return csrf_failure(request)
+
     code = normalize_language(request.POST.get("language"))
     next_url = request.POST.get("next", "")
     if not url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
@@ -204,7 +218,6 @@ def set_language(request):
             next_url = "/"
     if code:
         from django.utils import translation
-        from urllib.parse import urlsplit
 
         from .regional import split_language_prefix
 
