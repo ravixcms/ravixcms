@@ -330,6 +330,12 @@ class UpgradeRollbackTests(InstallerCase):
         services.approve_update("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
         self.assertEqual(PluginRecord.objects.get().version, "1.1.0")
 
+    def test_backup_digest_is_calculated_without_reopening_the_path(self):
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("path reopened")):
+            item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                         PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(hashlib.sha256((self.backups / item.archive).read_bytes()).hexdigest(), item.archive_sha256)
+
     def test_upgrade_must_be_newer(self):
         for v in ("1.0.0", "0.9.0"):
             with self.assertRaisesMessage(InstallError, "جدیدتر نیست"):

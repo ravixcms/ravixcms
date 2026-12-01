@@ -1,9 +1,12 @@
 import io
+import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
@@ -18,6 +21,46 @@ class SecurityBoundaryTests(SimpleTestCase):
         self.assertEqual(logs.sanitize(message), "خطا: postgres://کاربر:***@db/site")
         self.assertNotIn("sample", logs.sanitize(message, limit=35))
         self.assertEqual(logs.sanitize("x" * 4096, limit=5).splitlines()[0], "xxxxx")
+
+    def test_log_processing_has_a_bounded_runtime_for_large_fields(self):
+        code = """
+import django
+django.setup()
+from time import perf_counter
+from apps.updater.logs import sanitize
+
+started = perf_counter()
+for size in (2**12, 2**16, 2**20):
+    fields = ("ordinary-field " * (size // 15), "x" * size)
+    for field in fields:
+        assert sanitize(field, limit=32).startswith(field[:32])
+    text = "postgres://کاربر:" + "x" * size + "@db/site"
+    assert sanitize(text) == "postgres://کاربر:***@db/site"
+assert perf_counter() - started < 3
+"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=15)
+
+    @skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"), "directory descriptors required")
+    def test_bundle_does_not_follow_replaced_work_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "work"
+            directory.mkdir()
+            moved = directory.with_name("moved")
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                archive.writestr("index.json", "{}")
+            data.seek(0)
+            original_open = zipfile.ZipFile.open
+
+            def replace_directory(archive, member):
+                directory.rename(moved)
+                directory.mkdir()
+                return original_open(archive, member)
+
+            with patch.object(zipfile.ZipFile, "open", replace_directory), self.assertRaises(UpdateError):
+                work.extract_bundle(data, directory, max_total=100)
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertEqual((moved / "index.json").read_text(), "{}")
 
     def test_postgres_tools_receive_archive_streams_and_restore_atomically(self):
         with tempfile.TemporaryDirectory() as tmp, self.settings(RAVIX_UPDATE_BACKUP_DIR=tmp):

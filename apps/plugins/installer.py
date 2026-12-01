@@ -230,16 +230,28 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
     name = f"{slug}-{rec.version}-{timezone.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}.zip"
     path = _backup_path(slug, f"{slug}/{name}")
     path.parent.mkdir(exist_ok=True, mode=0o700)
+    created_stat = None
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in iter_files(source_dir):
-                zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w+b") as stream:
+            created_stat = os.fstat(stream.fileno())
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+                for f in iter_files(source_dir):
+                    zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
+            stream.seek(0)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if not os.path.samestat(created_stat, path.lstat()):
+                raise InstallError(gettext("The backup path is invalid."))
     except FileExistsError:
         raise InstallError(gettext("The backup file already exists.")) from None
     except (OSError, FingerprintError) as exc:
-        path.unlink(missing_ok=True)
+        if created_stat is not None:
+            try:
+                if os.path.samestat(created_stat, path.lstat()):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise InstallError((gettext("Creating the backup failed and the operation was not performed: %(exc)s") % {"exc": exc}))
     last = _applied_last_migration(slug)
     return PluginBackup.objects.create(slug=slug, version=rec.version, reason=reason, fingerprint=rec.fingerprint, manifest=rec.manifest, last_migration=last,
