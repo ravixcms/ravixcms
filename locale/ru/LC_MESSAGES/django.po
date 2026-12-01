@@ -14725,3 +14725,11 @@ msgstr "В пакете обновления повторяется имя фа�
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "Недопустимая запись в пакете обновления."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "Недопустимая конфигурация реестра или прокси CONNECT."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "Не удалось подключиться к реестру."

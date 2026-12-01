@@ -14892,3 +14892,11 @@ msgstr "Hay un nombre de archivo duplicado en el paquete de actualización."
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "El paquete de actualización contiene una entrada no válida."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "La configuración del registro o del proxy CONNECT no es válida."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "No se pudo conectar con el registro."

@@ -14131,3 +14131,11 @@ msgstr "更新包中存在重复的文件名。"
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "更新包中存在无效的条目。"
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "插件仓库或 CONNECT 代理的配置无效。"
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "无法连接到插件仓库。"

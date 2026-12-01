@@ -15013,3 +15013,11 @@ msgstr "Nom de fichier en double dans le paquet de mise à jour."
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "Entrée invalide dans le paquet de mise à jour."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "La configuration du registre ou du proxy CONNECT est invalide."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "Impossible de se connecter au registre."

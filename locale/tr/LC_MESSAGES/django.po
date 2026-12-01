@@ -14705,3 +14705,11 @@ msgstr "Güncelleme paketinde yinelenen dosya adı var."
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "Güncelleme paketinde geçersiz bir giriş var."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "Eklenti deposu veya CONNECT proxy yapılandırması geçersiz."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "Eklenti deposuna bağlanılamadı."

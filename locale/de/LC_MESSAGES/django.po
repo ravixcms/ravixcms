@@ -15004,3 +15004,11 @@ msgstr "Doppelter Dateiname im Update-Paket."
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "Ungültiger Eintrag im Update-Paket."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "Die Konfiguration der Registry oder des CONNECT-Proxys ist ungültig."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "Die Verbindung zur Registry konnte nicht hergestellt werden."

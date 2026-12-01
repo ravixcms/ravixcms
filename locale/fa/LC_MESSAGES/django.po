@@ -14543,3 +14543,11 @@ msgstr "نام فایل در بستهٔ به‌روزرسانی تکراری ا�
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "یکی از فایل‌های بستهٔ به‌روزرسانی نامعتبر است."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "پیکربندی مخزن افزونه‌ها یا پراکسی CONNECT نامعتبر است."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "اتصال به مخزن افزونه‌ها برقرار نشد."

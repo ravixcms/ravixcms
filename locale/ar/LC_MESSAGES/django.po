@@ -14492,3 +14492,11 @@ msgstr "اسم ملف مكرر في حزمة التحديث."
 #: apps/updater/work.py
 msgid "Invalid update bundle member."
 msgstr "أحد ملفات حزمة التحديث غير صالح."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "إعدادات السجل أو وكيل CONNECT غير صالحة."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "تعذّر الاتصال بالسجل."
