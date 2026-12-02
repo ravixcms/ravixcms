@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import subprocess
@@ -85,7 +86,7 @@ assert perf_counter() - started < 3
                 backup.subprocess, "run", side_effect=run_tool
             ), patch.object(backup.connection, "close"):
                 backend.backup(archive)
-                backend.restore(archive)
+                backend.restore(archive, expected_sha256=backup.sha256_file(archive))
 
     def test_postgres_preserves_a_port_list_as_one_option(self):
         config = {"HOST": "db1,db2", "PORT": "5432,5433", "NAME": "site"}
@@ -93,6 +94,42 @@ assert perf_counter() - started < 3
             backend = backup.PostgresBackend()
         self.assertIn("--host=db1,db2", backend.args)
         self.assertIn("--port=5432,5433", backend.args)
+
+    def test_restore_archive_consumes_the_descriptor_that_was_hashed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "files.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                info = tarfile.TarInfo("verified.txt")
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b"ok"))
+            expected = backup.sha256_file(archive)
+            digest = hashlib.file_digest
+
+            def replace_path(stream, algorithm):
+                result = digest(stream, algorithm)
+                archive.rename(root / "original.tar.gz")
+                archive.write_bytes(b"replacement")
+                return result
+
+            with patch.object(backup.hashlib, "file_digest", side_effect=replace_path):
+                backup.extract_archive(archive, root / "restored", expected_sha256=expected)
+            self.assertEqual((root / "restored/verified.txt").read_bytes(), b"ok")
+            self.assertEqual(archive.read_bytes(), b"replacement")
+
+    def test_fallback_refuses_to_verify_backup_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "original"
+            original.write_bytes(b"data")
+            alias = root / "alias"
+            try:
+                alias.symlink_to(original)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            with patch.object(backup.os, "O_NOFOLLOW", 0, create=True), self.assertRaises(UpdateError):
+                with backup._open_backup_stream(alias, backup.sha256_file(original)):
+                    self.fail("the alias was opened")
 
     def test_restore_archive_rejects_non_file_members_before_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:

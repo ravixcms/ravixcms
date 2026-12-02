@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -335,6 +336,35 @@ class UpgradeRollbackTests(InstallerCase):
             item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
                                          PluginBackup.Reason.UPGRADE, was_active=False)
         self.assertEqual(hashlib.sha256((self.backups / item.archive).read_bytes()).hexdigest(), item.archive_sha256)
+
+    def test_backup_cleanup_keeps_replacement_parent_untouched(self):
+        parent = self.backups / self.rec.slug
+        moved = self.backups / "moved"
+        digest = hashlib.file_digest
+
+        def replace_parent(stream, algorithm):
+            result = digest(stream, algorithm)
+            created, = parent.iterdir()
+            parent.rename(moved)
+            parent.mkdir()
+            (parent / created.name).write_bytes(b"replacement")
+            return result
+
+        for descriptor_support in (True, False):
+            with self.subTest(descriptor_support=descriptor_support):
+                supported = os.supports_dir_fd if descriptor_support else set()
+                with mock.patch.object(os, "supports_dir_fd", supported), mock.patch.object(
+                    installer.hashlib, "file_digest", side_effect=replace_parent
+                ), self.assertRaises(InstallError):
+                    installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                          PluginBackup.Reason.UPGRADE, was_active=False)
+                replacement, = parent.iterdir()
+                self.assertEqual(replacement.read_bytes(), b"replacement")
+                self.assertFalse(PluginBackup.objects.exists())
+                if descriptor_support and os.open in supported and hasattr(os, "O_NOFOLLOW"):
+                    self.assertEqual(list(moved.iterdir()), [])
+                shutil.rmtree(parent)
+                shutil.rmtree(moved)
 
     def test_upgrade_must_be_newer(self):
         for v in ("1.0.0", "0.9.0"):

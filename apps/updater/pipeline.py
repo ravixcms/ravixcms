@@ -394,7 +394,11 @@ def _db_restore(backend, info: dict, holder: str, run: UpdateRun):
     snap = _history_snapshot()
     job_rows = list(UpdateJob.objects.values())
     lock_rows = list(UpdateLock.objects.filter(holder=holder).values())
-    backend.restore(backups.managed_child(d, info["db_file"]))
+    archive = backups.managed_child(d, info["db_file"])
+    if isinstance(backend, backups.PostgresBackend):
+        backend.restore(archive, expected_sha256=info["db_sha256"])
+    else:
+        backend.restore(archive)
     has_jobs = UpdateJob._meta.db_table in connection.introspection.table_names()  # a backup from before the job table has none
     _restore_table(UpdateLock, [])  # قفل‌ها و کارها به ردیف‌های تاریخچه ارجاع دارند؛ اول خالی، بعد تاریخچه، بعد کارها و قفل جاری
     if has_jobs:
@@ -612,7 +616,8 @@ def _auto_rollback(run, holder, root, old_dir, work, backend, swapped, db_touche
     if swapped and not done_files:
         try:  # راه دوم: آرشیو پشتیبان
             d = backups.verify_backup(run.backup)
-            tmp = backups.extract_archive(backups.managed_child(d, run.backup["files_archive"]), work / "restore")
+            tmp = backups.extract_archive(backups.managed_child(d, run.backup["files_archive"]), work / "restore",
+                                          expected_sha256=run.backup["files_sha256"])
             swap_entries(root, tmp, package.CORE_ENTRIES, work / "old2", remove_missing=True)
             done_files = True
         except Exception as exc:  # noqa: BLE001
@@ -675,7 +680,8 @@ def recover_run(run_id: int, *, db_backend=None, root: Path | None = None, lifec
             step(run, "recover_verify", True, info["dir"])
             _set_lock(holder, "apply-recover")
             work = _work_dir()
-            tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore")
+            tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore",
+                                          expected_sha256=info["files_sha256"])
             swap_entries(root, tmp, package.CORE_ENTRIES, work / "old", remove_missing=True)
             step(run, "recover_files", True)
             if "code_check" in done:  # the migrations had (or were about to) start: the database goes back too
@@ -745,7 +751,8 @@ def rollback_run(run_id: int, user=None, *, confirm_data_loss: bool = False, run
             work = _work_dir()
             _set_lock(holder, "apply-rollback")
             try:
-                tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore")
+                tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore",
+                                          expected_sha256=info["files_sha256"])
                 swap_entries(root, tmp, package.CORE_ENTRIES, work / "old", remove_missing=True)
                 step(run, "restore_files", True)
                 _db_restore(backend, info, holder, run)

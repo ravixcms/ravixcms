@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tarfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.conf import settings
@@ -111,18 +112,12 @@ class PostgresBackend:
         with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             self._run("pg_dump", ["--format=custom"], gettext("Database backup"), stdout=stream)
 
-    def restore(self, src: Path):
+    def restore(self, src: Path, *, expected_sha256=None):
         src = self._backup_file(src)
-        if not src.is_file():
-            raise UpdateError(gettext("Invalid PostgreSQL backup path."))
-        connection.close()
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(src, flags), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise UpdateError(gettext("Invalid PostgreSQL backup path."))
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
             self._run("pg_restore", ["--clean", "--if-exists", "--no-owner",
-                                     "--exit-on-error", "--single-transaction"],
-                      gettext("Database restore"), stdin=stream)
+                                     "--exit-on-error", "--single-transaction"], gettext("Database restore"), stdin=stream)
 
     @staticmethod
     def _backup_file(path: Path) -> Path:
@@ -234,11 +229,32 @@ def make_files_archive(root: Path, dest: Path, extra: tuple = ()):
         os.chmod(dest, 0o600)
 
 
-def extract_archive(archive: Path, dest: Path) -> Path:
+@contextmanager
+def _open_backup_stream(path: Path, expected_sha256):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        before = None if nofollow else path.lstat()
+        stream = os.fdopen(os.open(path, flags), "rb")
+    except OSError as exc:
+        raise UpdateError(gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.")
+                          % {"info": path.name}) from exc
+    with stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or (before is not None and not os.path.samestat(before, opened)) or (
+            expected_sha256 is not None and hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha256
+        ):
+            raise UpdateError(gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.")
+                              % {"info": path.name})
+        stream.seek(0)
+        yield stream
+
+
+def extract_archive(archive: Path, dest: Path, *, expected_sha256=None) -> Path:
     """آرشیو پشتیبان را (پس از بررسی ناامنی) در پوشهٔ موقت ``dest`` باز می‌کند؛ جایگزینی فایل‌های سایت جداگانه و با swap انجام می‌شود."""
     base = dest.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "r:gz") as tar:
+    with _open_backup_stream(archive, expected_sha256) as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
         for m in tar.getmembers():
             tgt = (base / m.name).resolve()
             if not (tgt == base or base in tgt.parents) or not (m.isfile() or m.isdir()):
