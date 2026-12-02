@@ -95,6 +95,20 @@ assert perf_counter() - started < 3
         self.assertIn("--host=db1,db2", backend.args)
         self.assertIn("--port=5432,5433", backend.args)
 
+    def test_verified_restore_stream_is_a_distinct_private_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "backup"
+            payload = b"verified backup" * (1 << 18)
+            archive.write_bytes(payload)
+            expected = hashlib.sha256(payload).hexdigest()
+            with backup._open_backup_stream(archive, expected) as stream:
+                self.assertFalse(os.path.samestat(archive.stat(), os.fstat(stream.fileno())))
+                if os.name == "posix":
+                    self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o077, 0)
+                self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), expected)
+            with self.assertRaises(UpdateError), backup._open_backup_stream(archive, "0" * 64):
+                self.fail("unverified bytes were returned")
+
     def test_restore_archive_consumes_the_descriptor_that_was_hashed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

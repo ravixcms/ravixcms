@@ -395,7 +395,7 @@ def _db_restore(backend, info: dict, holder: str, run: UpdateRun):
     job_rows = list(UpdateJob.objects.values())
     lock_rows = list(UpdateLock.objects.filter(holder=holder).values())
     archive = backups.managed_child(d, info["db_file"])
-    if isinstance(backend, backups.PostgresBackend):
+    if isinstance(backend, (backups.PostgresBackend, backups.SqliteBackend, backups.MysqlBackend)):
         backend.restore(archive, expected_sha256=info["db_sha256"])
     else:
         backend.restore(archive)

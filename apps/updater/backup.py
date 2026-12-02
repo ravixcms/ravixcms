@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import tarfile
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -72,13 +73,22 @@ class SqliteBackend:
         finally:
             src.close()
 
-    def restore(self, src: Path):
-        connection.close()
-        tmp = Path(str(self.path) + ".restore-tmp")
-        shutil.copy2(src, tmp)
-        for ext in ("-wal", "-shm"):
-            Path(str(self.path) + ext).unlink(missing_ok=True)
-        os.replace(tmp, self.path)
+    def restore(self, src: Path, *, expected_sha256=None):
+        target = Path(self.path)
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".restore-", delete=False) as stage:
+                    tmp = Path(stage.name)
+                    shutil.copyfileobj(stream, stage, length=1 << 20)
+                for ext in ("-wal", "-shm"):
+                    Path(str(target) + ext).unlink(missing_ok=True)
+                os.replace(tmp, target)
+                tmp = None
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
 
 
 class PostgresBackend:
@@ -168,29 +178,28 @@ class MysqlBackend:
         with gzip.open(dest, "wt", encoding="utf-8") as fh:
             fh.write(buf.getvalue())
 
-    def restore(self, src: Path):
-        connection.close()
-        with open(src, "rb") as fh:
-            magic = fh.read(2)
-        if magic == b"\x1f\x8b":
-            import gzip
-            import tempfile
+    def restore(self, src: Path, *, expected_sha256=None):
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
+            magic = stream.read(2)
+            stream.seek(0)
+            if magic == b"\x1f\x8b":
+                import gzip
 
-            from django.core.management import call_command
+                from django.core.management import call_command
 
-            call_command("flush", interactive=False, verbosity=0)
-            with gzip.open(src, "rb") as zin, tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-                shutil.copyfileobj(zin, tmp)
-            try:
-                call_command("loaddata", tmp.name, verbosity=0)
-            finally:
-                os.unlink(tmp.name)
-            return
-        tool = self._tool("mysql", "mariadb")
-        if not tool:
-            raise UpdateError(gettext("The mysql client tool is not installed on the server; the restore was not possible."))
-        with open(src, "rb") as fh:
-            r = subprocess.run([tool, *self.args, "--default-character-set=utf8mb4", self.name_db], env=self.env, stdin=fh, capture_output=True, timeout=3600)
+                with tempfile.TemporaryDirectory() as work:
+                    fixture = Path(work) / "backup.json"
+                    with gzip.GzipFile(fileobj=stream, mode="rb") as zin, fixture.open("xb") as out:
+                        shutil.copyfileobj(zin, out, length=1 << 20)
+                    call_command("flush", interactive=False, verbosity=0)
+                    call_command("loaddata", str(fixture), verbosity=0)
+                return
+            tool = self._tool("mysql", "mariadb")
+            if not tool:
+                raise UpdateError(gettext("The mysql client tool is not installed on the server; the restore was not possible."))
+            r = subprocess.run([tool, *self.args, "--default-character-set=utf8mb4", self.name_db], env=self.env,
+                               stdin=stream, capture_output=True, timeout=3600)
         if r.returncode != 0:
             raise UpdateError((gettext("Database restore failed: %(sanitize)s") % {"sanitize": sanitize(r.stderr.decode("utf-8", "replace"), 500)}))
 
@@ -233,21 +242,37 @@ def make_files_archive(root: Path, dest: Path, extra: tuple = ()):
 def _open_backup_stream(path: Path, expected_sha256):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    invalid = gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": path.name}
     try:
         before = None if nofollow else path.lstat()
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            raise UpdateError(invalid)
         stream = os.fdopen(os.open(path, flags), "rb")
     except OSError as exc:
-        raise UpdateError(gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.")
-                          % {"info": path.name}) from exc
+        raise UpdateError(invalid) from exc
     with stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or (before is not None and not os.path.samestat(before, opened)) or (
-            expected_sha256 is not None and hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha256
-        ):
-            raise UpdateError(gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.")
-                              % {"info": path.name})
-        stream.seek(0)
-        yield stream
+        if not stat.S_ISREG(opened.st_mode) or (before is not None and not os.path.samestat(before, opened)):
+            raise UpdateError(invalid)
+        if expected_sha256 is None:
+            yield stream
+            return
+        # The source descriptor does not prevent concurrent writes to the
+        # same inode. Only verify and consume the private copy.
+        with tempfile.TemporaryFile(mode="w+b") as snapshot:
+            remaining = opened.st_size
+            while remaining:
+                chunk = stream.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise UpdateError(invalid)
+                snapshot.write(chunk)
+                remaining -= len(chunk)
+            snapshot.flush()
+            snapshot.seek(0)
+            if hashlib.file_digest(snapshot, "sha256").hexdigest() != expected_sha256:
+                raise UpdateError(invalid)
+            snapshot.seek(0)
+            yield snapshot
 
 
 def extract_archive(archive: Path, dest: Path, *, expected_sha256=None) -> Path:
