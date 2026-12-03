@@ -472,8 +472,8 @@ msgid "RAVIX_UPDATE_WEB_APPLY is on; the web service must have write access to t
 msgstr "RAVIX_UPDATE_WEB_APPLY روشن است؛ سرویس وب باید به کد و دیتابیس دسترسی نوشتن داشته باشد"
 
 #, python-format
-msgid "Ravix install token (for the /install/ page): %s — %s"
-msgstr "توکن نصب Ravix (برای صفحهٔ /install/): %s — %s"
+msgid "Ravix generated an install token. %s"
+msgstr "Ravix توکن نصب را ایجاد کرد. %s"
 
 #, python-format
 msgid "Ravix installation complete; superadmin: %s"

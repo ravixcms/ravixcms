@@ -211,6 +211,33 @@ jobs:
       - run: python scripts/e2e_backup_restore.py
       - run: python scripts/e2e_updater.py
 
+  restore-ubuntu-2204:
+    name: Restore (Ubuntu 22.04, system Python 3.10)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: PostgreSQL restore through the system Python
+        run: |
+          # The minimal Jammy image has no CA bundle. Use the runner trust store read-only.
+          docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" \
+            --mount type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/runner-ca-certificates.crt,readonly \
+            ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb bash -ec '
+            sed -i -E "s#http://(archive|security)[.]ubuntu[.]com/ubuntu/#https://azure.archive.ubuntu.com/ubuntu/#g" /etc/apt/sources.list
+            printf "%s\n" "Acquire::https::CaInfo \"/tmp/runner-ca-certificates.crt\";" "Acquire::Retries \"3\";" > /etc/apt/apt.conf.d/99ravix-ci-https
+            apt-get -o APT::Update::Error-Mode=any update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends python3 postgresql
+            . /etc/os-release
+            test "$ID:$VERSION_ID" = ubuntu:22.04
+            mkdir -p /tmp/ravix-test
+            cp -r /src/deploy /tmp/ravix-test/
+            mkdir /tmp/ravix-test/scripts
+            cp /src/scripts/e2e_restore_python310.py /tmp/ravix-test/scripts/
+            chmod -R a+rX /tmp/ravix-test
+            cd /tmp/ravix-test
+            runuser -u postgres -- pg_virtualenv /usr/bin/python3 scripts/e2e_restore_python310.py
+          '
+
   hash-lock:
     name: "قفل هش‌دار روی پایتون ${{ matrix.python }} (نصب تمیز با --require-hashes)"
     runs-on: ubuntu-24.04

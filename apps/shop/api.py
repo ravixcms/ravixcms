@@ -93,6 +93,7 @@ def _catalog(request):
 class GatewayListAPI(APIView):
     """درگاه‌های فعال برای نمایش در صفحهٔ پرداخت (فقط نام و برچسب؛ هرگز تنظیمات)."""
 
+    ravix_rate_scope = "public"
     permission_classes = [AllowAny]
 
     def get(self, request):
@@ -111,6 +112,7 @@ class GatewayListAPI(APIView):
 
 
 class CategoryListAPI(ListAPIView):
+    ravix_rate_scope = "public"
     permission_classes = [AllowAny]
     authentication_classes = []
     serializer_class = CategorySerializer
@@ -122,6 +124,7 @@ class CategoryListAPI(ListAPIView):
 
 
 class ProductListAPI(ListAPIView):
+    ravix_rate_scope = "public"
     permission_classes = [AllowAny]
     authentication_classes = []
     serializer_class = ProductSerializer
@@ -136,6 +139,7 @@ class ProductListAPI(ListAPIView):
 
 
 class ProductDetailAPI(RetrieveAPIView):
+    ravix_rate_scope = "public"
     permission_classes = [AllowAny]
     authentication_classes = []
     serializer_class = ProductSerializer
@@ -197,6 +201,7 @@ class OrderDetailSerializer(OrderSerializer):
 
 
 class OrderListAPI(ListAPIView):
+    ravix_rate_scope = "admin"
     permission_classes = [CanViewOrders]
     serializer_class = OrderSerializer
     pagination_class = Paginator
@@ -213,6 +218,7 @@ class OrderListAPI(ListAPIView):
 
 
 class OrderDetailAPI(RetrieveAPIView):
+    ravix_rate_scope = "admin"
     permission_classes = [CanViewOrders]
     serializer_class = OrderDetailSerializer
     lookup_field = "number"

@@ -15,11 +15,12 @@ import hashlib
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import traceback
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -32,7 +33,7 @@ from django.utils import timezone
 from . import discovery, events, registry, signing, sources, state, versions
 from .integrity import IntegrityError as FingerprintError
 from .integrity import fingerprint, iter_files
-from .manifest import Manifest
+from .manifest import SLUG_RE, Manifest
 from .models import PluginBackup, PluginOperationLock, PluginPackage, PluginRecord
 from .package import PackageError, extract_to, inspect
 from .services import PluginError, check_compat, run_migrations
@@ -213,20 +214,76 @@ def _backup_dir() -> Path:
     return d
 
 
+def _backup_path(slug: str, archive: str) -> Path:
+    name = Path(archive).name
+    if not SLUG_RE.fullmatch(slug) or archive != f"{slug}/{name}" or not name.endswith(".zip") or "\\" in name:
+        raise InstallError(gettext("The backup path is invalid."))
+    base = _backup_dir().resolve()
+    directory = base / slug
+    path = directory / name
+    if directory.is_symlink() or path.is_symlink() or path.resolve().parent != directory:
+        raise InstallError(gettext("The backup path is invalid."))
+    return path
+
+
 def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_active: bool) -> PluginBackup:
     slug = rec.slug
-    sub = _backup_dir() / slug
-    sub.mkdir(exist_ok=True, mode=0o700)
     name = f"{slug}-{rec.version}-{timezone.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}.zip"
-    path = sub / name
-    try:
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in iter_files(source_dir):
-                zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    except (OSError, FingerprintError) as exc:
-        path.unlink(missing_ok=True)
-        raise InstallError((gettext("Creating the backup failed and the operation was not performed: %(exc)s") % {"exc": exc}))
+    path = _backup_path(slug, f"{slug}/{name}")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    descriptor_support = (
+        nofollow and hasattr(os, "O_DIRECTORY")
+        and {os.open, os.mkdir, os.stat, os.unlink} <= os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    )
+    with ExitStack() as stack:
+        parent_fd = None
+        target = path
+        created_stat = None
+        try:
+            if descriptor_support:
+                directory_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+                base_fd = os.open(path.parent.parent, directory_flags)
+                stack.callback(os.close, base_fd)
+                try:
+                    os.mkdir(slug, 0o700, dir_fd=base_fd)
+                except FileExistsError:
+                    pass
+                parent_fd = os.open(slug, directory_flags, dir_fd=base_fd)
+                stack.callback(os.close, parent_fd)
+                parent_stat = os.fstat(parent_fd)
+                target = name
+            else:
+                path.parent.mkdir(exist_ok=True, mode=0o700)
+                parent_stat = path.parent.lstat()
+                if not stat.S_ISDIR(parent_stat.st_mode):
+                    raise InstallError(gettext("The backup path is invalid."))
+
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(target, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:
+                created_stat = os.fstat(stream.fileno())
+                with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for f in iter_files(source_dir):
+                        zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
+                stream.seek(0)
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if (not os.path.samestat(parent_stat, path.parent.lstat())
+                        or not os.path.samestat(created_stat, path.lstat())):
+                    raise InstallError(gettext("The backup path is invalid."))
+        except FileExistsError:
+            raise InstallError(gettext("The backup file already exists.")) from None
+        except (OSError, FingerprintError, InstallError) as exc:
+            if created_stat is not None:
+                try:
+                    if parent_fd is not None or os.path.samestat(parent_stat, path.parent.lstat()):
+                        current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
+                        if os.path.samestat(created_stat, current):
+                            os.unlink(target, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            if isinstance(exc, InstallError):
+                raise
+            raise InstallError((gettext("Creating the backup failed and the operation was not performed: %(exc)s") % {"exc": exc})) from exc
     last = _applied_last_migration(slug)
     return PluginBackup.objects.create(slug=slug, version=rec.version, reason=reason, fingerprint=rec.fingerprint, manifest=rec.manifest, last_migration=last,
                                        had_migrations=bool(last), was_active=was_active, config=rec.config or {}, archive=f"{slug}/{name}",
@@ -236,15 +293,17 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
 def _prune_backups(slug):
     keep = max(1, int(getattr(settings, "RAVIX_PLUGIN_BACKUPS_KEEP", 5)))
     for b in list(PluginBackup.objects.filter(slug=slug, restored_at__isnull=True))[keep:]:
-        (Path(settings.RAVIX_PLUGIN_BACKUP_DIR) / b.archive).unlink(missing_ok=True)
+        try:
+            path = _backup_path(b.slug, b.archive)
+        except InstallError:
+            logger.warning("Skipping invalid plugin backup record %s during cleanup.", b.pk)
+            continue
+        path.unlink(missing_ok=True)
         b.delete()
 
 
 def _archive_bytes(b: PluginBackup) -> bytes:
-    base = Path(settings.RAVIX_PLUGIN_BACKUP_DIR).resolve()
-    path = (base / b.archive).resolve()
-    if base not in path.parents:
-        raise InstallError(gettext("The backup path is invalid."))
+    path = _backup_path(b.slug, b.archive)
     try:
         data = path.read_bytes()
     except OSError:
@@ -256,10 +315,12 @@ def _archive_bytes(b: PluginBackup) -> bytes:
 
 # ------------------------------------------------------------------ ارتقا
 def _managed_dir(slug) -> Path:
+    if not SLUG_RE.fullmatch(slug):
+        raise InstallError(gettext("The plugin folder was not found."))
     item = discovery.find(slug)
     if item is None:
         raise InstallError(gettext("The plugin folder was not found."))
-    if item.path.parent.resolve() != install_root().resolve():
+    if item.path.name != slug or item.path.is_symlink() or item.path.parent.resolve() != install_root().resolve():
         raise InstallError(gettext("This plugin was placed manually (outside the automatic install folder); automatic upgrade and rollback are not possible for it."))
     return item.path
 
@@ -318,7 +379,7 @@ def upgrade(staged: Staged, user) -> PluginBackup:
                 raise
         except InstallError:
             backup.delete()  # عملیات انجام نشد؛ پشتیبان بی‌مصرف است
-            (Path(settings.RAVIX_PLUGIN_BACKUP_DIR) / backup.archive).unlink(missing_ok=True)
+            _backup_path(backup.slug, backup.archive).unlink(missing_ok=True)
             raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -403,7 +464,7 @@ def remove_files(slug: str, user) -> PluginBackup | None:
         item = discovery.find(slug)
         if item is None:
             return None
-        if item.path.parent.resolve() != install_root().resolve():
+        if item.path.name != slug or item.path.is_symlink() or item.path.parent.resolve() != install_root().resolve():
             raise InstallError(gettext("This folder was placed manually; delete the files yourself."))
         fake = PluginRecord(slug=slug, version=(item.manifest.version if item.manifest else "0.0.0"), fingerprint=fingerprint(item.path),
                             manifest=item.manifest.to_json() if item.manifest else {}, config={})

@@ -1,6 +1,7 @@
 """ارتقای قالب (اعتبارسنجی، پشتیبان، بازگشت خودکار) و واگذاری ارتقای افزونه به نصب‌کنندهٔ موجود."""
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +59,16 @@ class ThemeUpgrade(UpdaterCase):
         self.assertEqual(registry.get_theme("mytheme").version, "0.2.0")
         self.assertTrue(run.backup["dir"])
         self.assertFalse(UpdateLock.objects.exists())
+
+    def test_registry_record_outside_theme_roots_is_rejected(self):
+        self.publish_theme("0.2.0")
+        installed = registry.get_theme("mytheme")
+        outside = self.make_theme("0.1.0", self.base / "unmanaged")
+        with mock.patch.object(registry, "get_themes", return_value={"mytheme": replace(installed, path=outside)}):
+            with self.assertRaises(UpdateBlocked):
+                self.apply()
+        self.assertEqual((outside / "static/marker.txt").read_text(), "0.1.0")
+        self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.1.0")
 
     def test_unsigned_or_foreign_signed_theme_rejected_and_unchanged(self):
         self.publish_theme("0.2.0", seed=None)

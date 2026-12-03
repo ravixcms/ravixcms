@@ -38,6 +38,8 @@ class UserSerializer(serializers.ModelSerializer):
 class MeView(generics.RetrieveUpdateAPIView):
     """مشاهده و ویرایش پروفایل کاربر جاری."""
 
+    ravix_rate_scope = "account"
+    ravix_write_rate_scope = "write"
     serializer_class = UserSerializer
 
     def get_object(self):
@@ -47,6 +49,7 @@ class MeView(generics.RetrieveUpdateAPIView):
 class UserListAPIView(generics.ListAPIView):
     """فهرست کاربران (فقط مدیران)."""
 
+    ravix_rate_scope = "admin"
     serializer_class = UserSerializer
     permission_classes = [HasCapability]
     required_capability = "users.view"

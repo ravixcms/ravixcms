@@ -55,7 +55,7 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="ravix-e2e-bk-"))
     media, priv, bk = tmp / "media", tmp / "shop_private", tmp / "backups"
     env = {**os.environ, "DJANGO_SETTINGS_MODULE": "config.settings.development", "DATABASE_URL": url, "RAVIX_SHOP_ENABLED": "true",
-           "MEDIA_DIR": str(media), "RAVIX_SHOP_PRIVATE_ROOT": str(priv), "BACKUP_DIR": str(bk), "RAVIX_ENV_FILE": "/nonexistent",
+           "MEDIA_DIR": str(media), "RAVIX_SHOP_PRIVATE_ROOT": str(priv), "BACKUP_DIR": str(bk), "RAVIX_UPDATE_BACKUP_DIR": str(tmp / "updater-backups"), "RAVIX_ENV_FILE": "/nonexistent",
            "RAVIX_PLUGIN_INSTALL_DIR": str(tmp / "pi"), "RAVIX_PLUGIN_BACKUP_DIR": str(tmp / "pb"), "RAVIX_REGISTRY_STORAGE": str(tmp / "reg"), "RAVIX_RESTORE_YES": "1"}
     # در تنظیمات، MEDIA_ROOT ثابت است؛ برای آزمون، رسانه را با symlink به پوشهٔ موقت می‌بریم
     real_media = ROOT / "media"
@@ -132,12 +132,13 @@ print(p.digital_file.path)
                      "from django.test import Client; c=Client(); r=c.get('/fa/blog/bk-post/'); print('PAGE', r.status_code, 'متن مهم' in r.content.decode())"], env)
         check("PAGE 200 True" in client.stdout, "نوشتهٔ بازیابی‌شده در سایت عمومی نمایش داده می‌شود")
         print("۷) مسیر PostgreSQL در به‌روزرسان (apps.updater PostgresBackend: pg_dump/pg_restore)")
-        code = f"""
-from pathlib import Path
+        code = """
 from apps.content.models import Post
-from apps.updater.backup import PostgresBackend
+from apps.updater.backup import PostgresBackend, backup_dir
 b = PostgresBackend()
-f = Path({str(tmp / 'upd.dump')!r})
+probe = backup_dir() / "e2e-probe"
+probe.mkdir()
+f = probe / "db.dump"
 b.backup(f)
 Post.objects.all().delete()
 assert Post.objects.count() == 0

@@ -145,6 +145,10 @@ def _err(message, status=400, **extra):
     return JsonResponse({"ok": False, "error": message, **extra}, status=status)
 
 
+class RequestDataError(ValueError):
+    """An input validation message safe to return to the Studio client."""
+
+
 class ApiView(View):
     required_capability = "studio.edit"
 
@@ -159,15 +163,15 @@ class ApiView(View):
     def json_body(self, limit=None):
         request = self.request
         if request.content_type != "application/json":
-            raise ValueError(gettext("The content type must be application/json."))
+            raise RequestDataError(gettext("The content type must be application/json."))
         if len(request.body) > (limit or LIMITS["max_json_bytes"] + 8192):
-            raise ValueError(gettext("The data size exceeds the limit."))
+            raise RequestDataError(gettext("The data size exceeds the limit."))
         try:
             data = json.loads(request.body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ValueError(gettext("Invalid JSON."))
+            raise RequestDataError(gettext("Invalid JSON."))
         if not isinstance(data, dict):
-            raise ValueError(gettext("The request body must be a JSON object."))
+            raise RequestDataError(gettext("The request body must be a JSON object."))
         return data
 
     def get_document(self, doc_id) -> StudioDocument:
@@ -233,9 +237,9 @@ class DraftApi(ApiView):
             data = self.json_body()
             revision = data.get("revision")
             if isinstance(revision, bool) or not isinstance(revision, int):
-                raise ValueError(gettext("The revision number is invalid."))
+                raise RequestDataError(gettext("The revision number is invalid."))
             document = services.save_draft(document.pk, data.get("document"), revision, request.user, overwrite=data.get("overwrite") is True)
-        except ValueError as exc:
+        except RequestDataError as exc:
             return _err(str(exc))
         except DocumentInvalid as exc:
             return _err(gettext("The page structure is not valid."), 422, errors=exc.as_json())
@@ -254,7 +258,7 @@ class RenderApi(ApiView):
         try:
             data = self.json_body()
             doc = services.validate_for(document, data.get("document"), request.user)
-        except ValueError as exc:
+        except RequestDataError as exc:
             return _err(str(exc))
         except DocumentInvalid as exc:
             return _err(gettext("The page structure is not valid."), 422, errors=exc.as_json())
@@ -265,7 +269,7 @@ class RenderApi(ApiView):
 def _note(data):
     note = data.get("note", "")
     if not isinstance(note, str):
-        raise ValueError(gettext("The note must be text."))
+        raise RequestDataError(gettext("The note must be text."))
     return note.strip()[:200]
 
 
@@ -288,8 +292,8 @@ class VersionsApi(ApiView):
             elif action == "unpublish":
                 services.unpublish(document.pk, request.user)
             else:
-                raise ValueError(gettext("Unknown action."))
-        except ValueError as exc:
+                raise RequestDataError(gettext("Unknown action."))
+        except RequestDataError as exc:
             return _err(str(exc))
         except PermissionDenied:
             return _err(gettext("You do not have permission to approve and publish."), 403)
@@ -322,8 +326,8 @@ class VersionActionApi(ApiView):
             elif action == "rollback":
                 services.rollback(document.pk, number, request.user)
             else:
-                raise ValueError(gettext("Unknown action."))
-        except ValueError as exc:
+                raise RequestDataError(gettext("Unknown action."))
+        except RequestDataError as exc:
             return _err(str(exc))
         except PermissionDenied:
             return _err(gettext("You do not have permission to approve and publish."), 403)
@@ -364,7 +368,7 @@ class ImportApi(ApiView):
             data = self.json_body(limit=LIMITS["max_json_bytes"] + 16384)
             mode = "append" if data.get("mode") == "append" else "replace"
             document, cleared = services.import_into_draft(document.pk, data.get("payload"), request.user, mode=mode)
-        except ValueError as exc:
+        except RequestDataError as exc:
             return _err(str(exc))
         except DocumentInvalid as exc:
             return _err(gettext("The file is not a valid Studio layout."), 422, errors=exc.as_json())

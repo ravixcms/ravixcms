@@ -1,6 +1,7 @@
 """منطق مخزن: ناشر مجاز، آپلود/انتشار نسخه، سازگاری، جست‌وجو. همهٔ بررسی‌های دسترسی اینجا (و در لایهٔ view) انجام می‌شود."""
 from django.utils.translation import gettext
 import hashlib
+import logging
 from dataclasses import dataclass
 
 from django.conf import settings
@@ -14,6 +15,9 @@ from apps.plugins import versions
 
 from .models import Category, HubPlugin, HubVersion, Publisher, PublisherToken
 from .packages import Inspected, PackageError, inspect
+
+
+logger = logging.getLogger(__name__)
 
 
 class HubError(Exception):
@@ -158,7 +162,9 @@ def sign_version(ver: HubVersion) -> bool:
             return False
         ver.signature, ver.signature_key_id = signing.sign(seed, ver.plugin.slug, ver.version, ver.sha256, ver.fingerprint)
     except (signing.SigningError, ValueError) as exc:
-        raise HubError((gettext("Signing the version failed (check the registry signing key): %(exc)s") % {"exc": exc}))
+        error_type = type(exc).__name__
+        logger.error("Registry signing failed for version %s (%s)", ver.pk, error_type)
+        raise HubError(gettext("Signing the version failed (check the registry signing key): %(exc)s") % {"exc": error_type}) from None
     return True
 
 

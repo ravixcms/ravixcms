@@ -160,7 +160,7 @@ RAVIX_BACKUP_DIR = Path(env("RAVIX_BACKUP_DIR", str(DATA_DIR / "backups")))
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "formatters": {"std": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
+    "formatters": {"std": {"()": "apps.core.logging.OrderTokenFormatter", "format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
     "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "std"}},
     "root": {"handlers": ["console"], "level": env("RAVIX_LOG_LEVEL", "INFO")},
     "loggers": {"django.request": {"handlers": ["console"], "level": "WARNING", "propagate": False}},
