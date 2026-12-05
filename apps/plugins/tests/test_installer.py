@@ -251,6 +251,36 @@ class PlaceAndLifecycleTests(InstallerCase):
         self.assertFalse(rec.is_active)
         self.assertEqual(PluginPackage.objects.get().fingerprint, rec.fingerprint)
 
+    def test_install_refuses_untrusted_parent_and_symlink(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        parent = self.tmp / "untrusted"
+        parent.mkdir(mode=0o700)
+        (parent / "link").symlink_to(parent, target_is_directory=True)
+        for root, mode in ((parent / "new", 0o770), (parent / "link", 0o700)):
+            with self.subTest(root=root):
+                parent.chmod(mode)
+                try:
+                    with override_settings(RAVIX_PLUGIN_INSTALL_DIR=root), self.assertRaises(InstallError):
+                        self.local(pkg())
+                finally:
+                    parent.chmod(0o700)
+                self.assertFalse((parent / "new").exists())
+                self.assertFalse((parent / "demo_pkg").exists())
+                self.assertFalse(PluginPackage.objects.exists())
+
+    def test_missing_managed_file_primitives_leaves_install_and_uninstall_unchanged(self):
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            self.local(pkg())
+        self.assertFalse((self.tmp / "demo_pkg").exists())
+        self.local(pkg())
+        rec = services.install("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            services.uninstall(rec.slug, self.admin, remove_files=True)
+        self.assertTrue(PluginRecord.objects.filter(pk=rec.pk).exists())
+        self.assertTrue((self.tmp / "demo_pkg" / "plugin.json").exists())
+        self.assertFalse(PluginBackup.objects.exists())
+
     def test_refuses_overwrite_existing_dir(self):
         self.write_plugin("demo_pkg")
         with self.assertRaisesMessage(InstallError, "بازنویسی نمی‌کنیم"):

@@ -56,6 +56,34 @@ def _require_admin(user):
         raise InstallError(gettext("Only an administrator may do this."))
 
 
+def require_managed_install_root(root: Path, *, allow_missing=False):
+    """Refuse automatic file mutations without a trusted install tree."""
+    if (os.name != "posix" or not hasattr(os, "geteuid") or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NONBLOCK") or not getattr(os, "O_NOFOLLOW", 0)
+            or not {os.open, os.mkdir, os.stat, os.unlink} <= os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks
+            or not shutil.rmtree.avoids_symlink_attacks):
+        raise InstallError(gettext("Your request could not be processed."))
+    root = root.absolute()
+    uid = os.geteuid()
+    invalid = gettext("The install folder is not writable (%(strerror)s). Check the permissions of RAVIX_PLUGIN_INSTALL_DIR.") % {
+        "strerror": gettext("The plugin folder could not be read."),
+    }
+    for path in (*reversed(root.parents), root):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if allow_missing and path == root:
+                return
+            raise InstallError(invalid) from None
+        trusted_owners = {uid} if path == root else {0, uid}
+        # A mount namespace can expose the filesystem root with an unmapped UID.
+        untrusted_owner = info.st_uid not in trusted_owners and (path == root or path.parent != path)
+        sticky_parent = path != root and bool(info.st_mode & stat.S_ISVTX)
+        if (not stat.S_ISDIR(info.st_mode) or untrusted_owner
+                or (info.st_mode & 0o022 and not sticky_parent)):
+            raise InstallError(invalid)
+
 def _require_web_install():
     if not settings.RAVIX_PLUGIN_WEB_INSTALL:
         raise InstallError(gettext("Web installation is off. To enable it, set RAVIX_PLUGIN_WEB_INSTALL=true in the server settings (only when you have made the install folder writable for the service)."))
@@ -167,6 +195,7 @@ def place_new(staged: Staged, user, *, root: Path | None = None) -> PluginPackag
     """فایل‌ها را اتمی در پوشهٔ نصب می‌گذارد. ثبت/تأیید/فعال‌سازی بعداً در پنل انجام می‌شود."""
     slug = staged.manifest.slug
     root = Path(root) if root else install_root()
+    require_managed_install_root(root, allow_missing=True)
     with plugin_lock(slug, "install"):
         if PluginRecord.objects.filter(slug=slug).exists():
             raise InstallError(gettext("This plugin is already installed; use “Upgrade” for a new version."))
@@ -174,7 +203,8 @@ def place_new(staged: Staged, user, *, root: Path | None = None) -> PluginPackag
         if existing is not None or (root / slug).exists():
             raise InstallError((gettext("A folder named “%(slug)s” already exists on the server; we will not overwrite it.") % {"slug": slug}))
         try:
-            root.mkdir(parents=True, exist_ok=True)
+            root.mkdir(exist_ok=True)
+            require_managed_install_root(root)
             tmp = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
         except OSError as exc:
             raise InstallError((gettext("The install folder is not writable (%(strerror)s). Check the permissions of RAVIX_PLUGIN_INSTALL_DIR.") % {"strerror": exc.strerror}))
@@ -394,6 +424,7 @@ def _swap(target: Path, new_dir: Path, root: Path):
 def upgrade(staged: Staged, user) -> PluginBackup:
     slug = staged.manifest.slug
     root = install_root()
+    require_managed_install_root(root)
     with plugin_lock(slug, "upgrade"):
         rec = PluginRecord.objects.filter(slug=slug).first()
         if rec is None:
@@ -440,6 +471,7 @@ def upgrade(staged: Staged, user) -> PluginBackup:
 def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
     _require_admin(user)
     _require_web_install()
+    require_managed_install_root(install_root())
     b = PluginBackup.objects.filter(pk=backup_id).first()
     if b is None:
         raise InstallError(gettext("The backup was not found."))
@@ -504,6 +536,7 @@ def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
 def remove_files(slug: str, user) -> PluginBackup | None:
     """پس از حذف رکورد: پوشهٔ افزونهٔ نصب‌شده با نصب‌کننده به آرشیو پشتیبان می‌رود و از پوشهٔ نصب پاک می‌شود (قابل بازیابی)."""
     _require_admin(user)
+    require_managed_install_root(install_root())
     with plugin_lock(slug, "remove"):
         if PluginRecord.objects.filter(slug=slug).exists():
             raise InstallError(gettext("Uninstall the plugin first."))
