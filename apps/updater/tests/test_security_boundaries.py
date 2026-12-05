@@ -59,6 +59,17 @@ assert perf_counter() - started < 3
 """
         subprocess.run([sys.executable, "-c", code], check=True, timeout=15)
 
+    def test_bundle_without_directory_handles_leaves_destination_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                archive.writestr("index.json", "{}")
+            data.seek(0)
+            with patch.object(os, "supports_dir_fd", set()), self.assertRaises(UpdateError):
+                work.extract_bundle(data, directory, max_total=100)
+            self.assertEqual(list(directory.iterdir()), [])
+
     @skipUnless(os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"), "directory descriptors required")
     def test_bundle_does_not_follow_replaced_work_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

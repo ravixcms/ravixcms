@@ -421,21 +421,29 @@ class UpgradeRollbackTests(InstallerCase):
             (parent / created.name).write_bytes(b"replacement")
             return result
 
-        for descriptor_support in (True, False):
-            with self.subTest(descriptor_support=descriptor_support):
-                supported = os.supports_dir_fd if descriptor_support else set()
-                with mock.patch.object(os, "supports_dir_fd", supported), mock.patch.object(
-                    installer.hashlib, "file_digest", side_effect=replace_parent
-                ), self.assertRaises(InstallError):
-                    installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
-                                          PluginBackup.Reason.UPGRADE, was_active=False)
-                replacement, = parent.iterdir()
-                self.assertEqual(replacement.read_bytes(), b"replacement")
-                self.assertFalse(PluginBackup.objects.exists())
-                if descriptor_support and os.open in supported and hasattr(os, "O_NOFOLLOW"):
-                    self.assertEqual(list(moved.iterdir()), [])
-                shutil.rmtree(parent)
-                shutil.rmtree(moved)
+        with mock.patch.object(installer.hashlib, "file_digest", side_effect=replace_parent), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        replacement, = parent.iterdir()
+        self.assertEqual(replacement.read_bytes(), b"replacement")
+        self.assertFalse(PluginBackup.objects.exists())
+        self.assertEqual(list(moved.iterdir()), [])
+
+    def test_backup_creation_refuses_missing_descriptor_capabilities(self):
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_backup_creation_rejects_symlink_in_configured_root_ancestors(self):
+        alias = self.backups / "alias"
+        alias.symlink_to(self.tmp, target_is_directory=True)
+        with override_settings(RAVIX_PLUGIN_BACKUP_DIR=alias / "backups"), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertFalse((self.tmp / "backups").exists())
+        self.assertFalse(PluginBackup.objects.exists())
 
     def test_upgrade_must_be_newer(self):
         for v in ("1.0.0", "0.9.0"):

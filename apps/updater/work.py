@@ -43,21 +43,32 @@ def extract_bundle(fileobj, folder, *, max_total: int) -> None:
             names.add(key)
         if "index.json" not in names:
             raise UpdateError(gettext("index.json was not found in the update source folder."))
-        directory_fd = None
         nofollow = getattr(os, "O_NOFOLLOW", 0)
-        if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and nofollow:
+        invalid = gettext("Invalid update bundle member.")
+        if not (hasattr(os, "geteuid") and os.open in os.supports_dir_fd
+                and hasattr(os, "O_DIRECTORY") and nofollow):
+            raise UpdateError(invalid)
+        try:
             directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | nofollow)
-            stack.callback(os.close, directory_fd)
+        except OSError as exc:
+            raise UpdateError(invalid) from exc
+        stack.callback(os.close, directory_fd)
+        directory_info = os.fstat(directory_fd)
+        if directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o022:
+            raise UpdateError(invalid)
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | getattr(os, "O_BINARY", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
         written = 0
         for info in infos:
-            target = info.filename if directory_fd is not None else folder / info.filename
-            with zf.open(info) as src, os.fdopen(os.open(target, flags, 0o600, dir_fd=directory_fd), "wb") as out:
+            with zf.open(info) as src, os.fdopen(os.open(info.filename, flags, 0o600, dir_fd=directory_fd), "wb") as out:
                 while chunk := src.read(1 << 20):
                     written += len(chunk)
                     if written > max_total:
                         raise UpdateError(gettext("The package is larger than the size limit."))
                     out.write(chunk)
-        if directory_fd is not None and not os.path.samestat(os.fstat(directory_fd), folder.lstat()):
-            raise UpdateError(gettext("Invalid update bundle member."))
+        try:
+            published_info = folder.lstat()
+        except OSError as exc:
+            raise UpdateError(invalid) from exc
+        if not os.path.samestat(directory_info, published_info):
+            raise UpdateError(invalid)

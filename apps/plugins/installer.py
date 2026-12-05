@@ -238,118 +238,89 @@ def _applied_last_migration(slug) -> str:
     return MigrationRecorder.Migration.objects.filter(app=f"plugin_{slug}").order_by("-id").values_list("name", flat=True).first() or ""
 
 
-def _backup_dir() -> Path:
-    d = Path(settings.RAVIX_PLUGIN_BACKUP_DIR)
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return d
-
-
-def _validate_backup_directory(info):
-    if not stat.S_ISDIR(info.st_mode):
-        raise InstallError(gettext("The backup path is invalid."))
-    if hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
-        raise InstallError(gettext("The backup path is invalid."))
-
-
-def _backup_path(slug: str, archive: str) -> Path:
+def _backup_names(slug: str, archive: str) -> tuple[str, str]:
     name = Path(archive).name
     if not SLUG_RE.fullmatch(slug) or archive != f"{slug}/{name}" or not name.endswith(".zip") or "\\" in name:
         raise InstallError(gettext("The backup path is invalid."))
-    base = _backup_dir().resolve()
-    _validate_backup_directory(base.lstat())
-    directory = base / slug
-    try:
-        directory_info = directory.lstat()
-    except FileNotFoundError:
-        pass  # The first backup creates the per-plugin directory.
-    else:
-        _validate_backup_directory(directory_info)
-    path = directory / name
-    if directory.is_symlink() or path.is_symlink() or path.resolve().parent != directory:
+    return slug, name
+
+
+@contextmanager
+def _open_backup_parent(slug: str, archive: str, *, create=False):
+    slug, name = _backup_names(slug, archive)
+    required = {os.open, os.mkdir, os.stat, os.unlink}
+    if (os.name != "posix" or not hasattr(os, "geteuid") or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NONBLOCK") or not getattr(os, "O_NOFOLLOW", 0)
+            or not required <= os.supports_dir_fd or os.stat not in os.supports_follow_symlinks):
         raise InstallError(gettext("The backup path is invalid."))
-    return path
+
+    root = Path(settings.RAVIX_PLUGIN_BACKUP_DIR).absolute()
+    anchor, *parts = root.parts
+    if not parts or ".." in parts:
+        raise InstallError(gettext("The backup path is invalid."))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    uid = os.geteuid()
+    with ExitStack() as stack:
+        directory_fd = os.open(anchor, flags)
+        stack.callback(os.close, directory_fd)
+        if os.fstat(directory_fd).st_mode & 0o022:
+            raise InstallError(gettext("The backup path is invalid."))
+        for index, part in enumerate((*parts, slug)):
+            private = index >= len(parts) - 1
+            if create and private:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=directory_fd)
+                except FileExistsError:
+                    pass
+            child_fd = os.open(part, flags, dir_fd=directory_fd)
+            stack.callback(os.close, child_fd)
+            info = os.fstat(child_fd)
+            owners = {uid} if private else {0, uid}
+            sticky_parent = not private and bool(info.st_mode & stat.S_ISVTX)
+            if info.st_uid not in owners or (info.st_mode & 0o022 and not sticky_parent):
+                raise InstallError(gettext("The backup path is invalid."))
+            directory_fd = child_fd
+        yield directory_fd, name
 
 
 def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_active: bool) -> PluginBackup:
     slug = rec.slug
     name = f"{slug}-{rec.version}-{timezone.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}.zip"
-    path = _backup_path(slug, f"{slug}/{name}")
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    descriptor_support = (
-        nofollow and hasattr(os, "O_DIRECTORY")
-        and {os.open, os.mkdir, os.stat, os.unlink} <= os.supports_dir_fd
-        and os.stat in os.supports_follow_symlinks
-    )
-    with ExitStack() as stack:
-        parent_fd = None
-        target = path
-        created_stat = None
-        try:
-            if descriptor_support:
-                directory_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
-                base_fd = os.open(path.parent.parent, directory_flags)
-                stack.callback(os.close, base_fd)
-                _validate_backup_directory(os.fstat(base_fd))
-                try:
-                    os.mkdir(slug, 0o700, dir_fd=base_fd)
-                except FileExistsError:
-                    pass
-                parent_fd = os.open(slug, directory_flags, dir_fd=base_fd)
-                stack.callback(os.close, parent_fd)
-                parent_stat = os.fstat(parent_fd)
-                _validate_backup_directory(parent_stat)
-                target = name
-            else:
-                path.parent.mkdir(exist_ok=True, mode=0o700)
-                parent_stat = path.parent.lstat()
-                _validate_backup_directory(parent_stat)
-
-            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(target, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:
-                created_stat = os.fstat(stream.fileno())
-                with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for f in iter_files(source_dir):
-                        zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
-                stream.seek(0)
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if (not os.path.samestat(parent_stat, path.parent.lstat())
-                        or not os.path.samestat(created_stat, path.lstat())):
-                    raise InstallError(gettext("The backup path is invalid."))
-        except FileExistsError:
-            raise InstallError(gettext("The backup file already exists.")) from None
-        except (OSError, FingerprintError, InstallError) as exc:
-            if created_stat is not None:
-                try:
-                    if parent_fd is not None or os.path.samestat(parent_stat, path.parent.lstat()):
+    archive = f"{slug}/{name}"
+    try:
+        with _open_backup_parent(slug, archive, create=True) as (parent_fd, target):
+            created_stat = None
+            try:
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with os.fdopen(os.open(target, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:
+                    created_stat = os.fstat(stream.fileno())
+                    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for f in iter_files(source_dir):
+                            zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    with _open_backup_parent(slug, archive) as (published_fd, published_name):
+                        if (not os.path.samestat(os.fstat(parent_fd), os.fstat(published_fd))
+                                or not os.path.samestat(created_stat, os.stat(
+                                    published_name, dir_fd=published_fd, follow_symlinks=False))):
+                            raise InstallError(gettext("The backup path is invalid."))
+            except (OSError, FingerprintError, InstallError):
+                if created_stat is not None:
+                    try:
                         current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
                         if os.path.samestat(created_stat, current):
                             os.unlink(target, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            if isinstance(exc, InstallError):
+                    except OSError:
+                        pass
                 raise
-            raise InstallError((gettext("Creating the backup failed and the operation was not performed: %(exc)s") % {"exc": exc})) from exc
+    except FileExistsError:
+        raise InstallError(gettext("The backup file already exists.")) from None
+    except (OSError, FingerprintError) as exc:
+        raise InstallError((gettext("Creating the backup failed and the operation was not performed: %(exc)s") % {"exc": exc})) from exc
     last = _applied_last_migration(slug)
     return PluginBackup.objects.create(slug=slug, version=rec.version, reason=reason, fingerprint=rec.fingerprint, manifest=rec.manifest, last_migration=last,
-                                       had_migrations=bool(last), was_active=was_active, config=rec.config or {}, archive=f"{slug}/{name}",
+                                       had_migrations=bool(last), was_active=was_active, config=rec.config or {}, archive=archive,
                                        archive_sha256=digest, created_by=user if getattr(user, "pk", None) else None)
-
-
-@contextmanager
-def _open_backup_parent(slug: str, archive: str):
-    path = _backup_path(slug, archive)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if not nofollow or not hasattr(os, "O_DIRECTORY") or not {os.open, os.unlink} <= os.supports_dir_fd:
-        raise InstallError(gettext("The backup path is invalid."))
-    flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
-    with ExitStack() as stack:
-        root_fd = os.open(path.parent.parent, flags)
-        stack.callback(os.close, root_fd)
-        _validate_backup_directory(os.fstat(root_fd))
-        parent_fd = os.open(path.parent.name, flags, dir_fd=root_fd)
-        stack.callback(os.close, parent_fd)
-        _validate_backup_directory(os.fstat(parent_fd))
-        yield parent_fd, path.name
 
 
 def _remove_backup(b: PluginBackup):
