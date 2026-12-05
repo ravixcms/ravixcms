@@ -305,24 +305,53 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
                                        archive_sha256=digest, created_by=user if getattr(user, "pk", None) else None)
 
 
+@contextmanager
+def _open_backup_parent(slug: str, archive: str):
+    path = _backup_path(slug, archive)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow or not hasattr(os, "O_DIRECTORY") or not {os.open, os.unlink} <= os.supports_dir_fd:
+        raise InstallError(gettext("The backup path is invalid."))
+    flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+    with ExitStack() as stack:
+        root_fd = os.open(path.parent.parent, flags)
+        stack.callback(os.close, root_fd)
+        _validate_backup_directory(os.fstat(root_fd))
+        parent_fd = os.open(path.parent.name, flags, dir_fd=root_fd)
+        stack.callback(os.close, parent_fd)
+        _validate_backup_directory(os.fstat(parent_fd))
+        yield parent_fd, path.name
+
+
+def _remove_backup(b: PluginBackup):
+    try:
+        with _open_backup_parent(b.slug, b.archive) as (parent_fd, name):
+            os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+    b.delete()
+
+
 def _prune_backups(slug):
     keep = max(1, int(getattr(settings, "RAVIX_PLUGIN_BACKUPS_KEEP", 5)))
     for b in list(PluginBackup.objects.filter(slug=slug, restored_at__isnull=True))[keep:]:
         try:
-            path = _backup_path(b.slug, b.archive)
-        except InstallError:
-            logger.warning("Skipping invalid plugin backup record %s during cleanup.", b.pk)
-            continue
-        path.unlink(missing_ok=True)
-        b.delete()
+            _remove_backup(b)
+        except (InstallError, OSError):
+            logger.warning("Skipping plugin backup record %s during cleanup.", b.pk)
 
 
 def _archive_bytes(b: PluginBackup) -> bytes:
-    path = _backup_path(b.slug, b.archive)
     try:
-        data = path.read_bytes()
-    except OSError:
-        raise InstallError(gettext("The backup file was not found."))
+        with _open_backup_parent(b.slug, b.archive) as (parent_fd, name):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=parent_fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_mode & 0o022):
+                    raise InstallError(gettext("The backup path is invalid."))
+                data = stream.read()
+    except OSError as exc:
+        raise InstallError(gettext("The backup file was not found.")) from exc
     if hashlib.sha256(data).hexdigest() != b.archive_sha256:
         raise InstallError(gettext("The integrity of the backup file could not be verified (SHA-256 mismatch); restoring from it is forbidden."))
     return data
@@ -393,8 +422,10 @@ def upgrade(staged: Staged, user) -> PluginBackup:
                     state.invalidate()
                 raise
         except InstallError:
-            backup.delete()  # عملیات انجام نشد؛ پشتیبان بی‌مصرف است
-            _backup_path(backup.slug, backup.archive).unlink(missing_ok=True)
+            try:
+                _remove_backup(backup)
+            except (InstallError, OSError):
+                logger.warning("Could not clean up plugin backup record %s.", backup.pk)
             raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

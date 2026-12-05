@@ -355,6 +355,29 @@ class UpgradeRollbackTests(InstallerCase):
                 self.assertEqual(list(parent.iterdir()), [])
                 self.assertFalse(PluginBackup.objects.exists())
 
+    def test_restore_refuses_archive_writable_by_other_accounts(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                     PluginBackup.Reason.UPGRADE, was_active=False)
+        archive = self.backups / item.archive
+        info = archive.stat()
+        archive.chmod(0o660)
+        try:
+            with self.assertRaises(InstallError):
+                installer._archive_bytes(item)
+        finally:
+            archive.chmod(info.st_mode & 0o777)
+        self.assertEqual(installer._archive_bytes(item), archive.read_bytes())
+
+    def test_cleanup_refuses_to_delete_when_directory_handles_are_unavailable(self):
+        item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                     PluginBackup.Reason.UPGRADE, was_active=False)
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            installer._remove_backup(item)
+        self.assertTrue((self.backups / item.archive).is_file())
+        self.assertTrue(PluginBackup.objects.filter(pk=item.pk).exists())
+
     def test_backup_cleanup_keeps_replacement_parent_untouched(self):
         parent = self.backups / self.rec.slug
         moved = self.backups / "moved"

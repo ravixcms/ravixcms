@@ -202,6 +202,25 @@ class EditorFlowTests(StudioBase):
         self.assertIsNone(state["live"])
         self.assertEqual(jpost(self.c, url, {"action": "unpublish"}).status_code, 409)
 
+    def test_unknown_request_error_uses_public_message_in_both_languages(self):
+        from django.conf import settings
+        from django.utils.translation import gettext, override
+        from apps.studio.views import RequestDataError
+
+        doc = self.put_draft(simple_doc("validation"))
+        url = reverse("studio:api_draft", args=[doc.pk])
+        marker = "internal diagnostic marker"
+        for language in ("fa", "en"):
+            with self.subTest(language=language), override(language), patch(
+                "apps.studio.views.ApiView.json_body", side_effect=RequestDataError(marker)
+            ):
+                expected = gettext("Your request could not be processed.")
+                self.c.cookies[settings.LANGUAGE_COOKIE_NAME] = language
+                response = jpost(self.c, url, {"revision": 0})
+                self.assertEqual(response.status_code, 400)
+                self.assertNotContains(response, marker, status_code=400)
+                self.assertEqual(response.json()["error"], expected)
+
     def test_workflow_errors_do_not_expose_internal_diagnostics(self):
         doc = self.put_draft(simple_doc("flow"))
         marker = "internal diagnostic marker"
