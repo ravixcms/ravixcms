@@ -214,12 +214,26 @@ def _backup_dir() -> Path:
     return d
 
 
+def _validate_backup_directory(info):
+    if not stat.S_ISDIR(info.st_mode):
+        raise InstallError(gettext("The backup path is invalid."))
+    if hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise InstallError(gettext("The backup path is invalid."))
+
+
 def _backup_path(slug: str, archive: str) -> Path:
     name = Path(archive).name
     if not SLUG_RE.fullmatch(slug) or archive != f"{slug}/{name}" or not name.endswith(".zip") or "\\" in name:
         raise InstallError(gettext("The backup path is invalid."))
     base = _backup_dir().resolve()
+    _validate_backup_directory(base.lstat())
     directory = base / slug
+    try:
+        directory_info = directory.lstat()
+    except FileNotFoundError:
+        pass  # The first backup creates the per-plugin directory.
+    else:
+        _validate_backup_directory(directory_info)
     path = directory / name
     if directory.is_symlink() or path.is_symlink() or path.resolve().parent != directory:
         raise InstallError(gettext("The backup path is invalid."))
@@ -245,6 +259,7 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
                 directory_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
                 base_fd = os.open(path.parent.parent, directory_flags)
                 stack.callback(os.close, base_fd)
+                _validate_backup_directory(os.fstat(base_fd))
                 try:
                     os.mkdir(slug, 0o700, dir_fd=base_fd)
                 except FileExistsError:
@@ -252,12 +267,12 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
                 parent_fd = os.open(slug, directory_flags, dir_fd=base_fd)
                 stack.callback(os.close, parent_fd)
                 parent_stat = os.fstat(parent_fd)
+                _validate_backup_directory(parent_stat)
                 target = name
             else:
                 path.parent.mkdir(exist_ok=True, mode=0o700)
                 parent_stat = path.parent.lstat()
-                if not stat.S_ISDIR(parent_stat.st_mode):
-                    raise InstallError(gettext("The backup path is invalid."))
+                _validate_backup_directory(parent_stat)
 
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | getattr(os, "O_BINARY", 0)
             with os.fdopen(os.open(target, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:

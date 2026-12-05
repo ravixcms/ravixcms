@@ -337,6 +337,24 @@ class UpgradeRollbackTests(InstallerCase):
                                          PluginBackup.Reason.UPGRADE, was_active=False)
         self.assertEqual(hashlib.sha256((self.backups / item.archive).read_bytes()).hexdigest(), item.archive_sha256)
 
+    def test_backup_refuses_directories_writable_by_other_accounts(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        self.backups.mkdir(exist_ok=True, mode=0o700)
+        parent = self.backups / self.rec.slug
+        parent.mkdir(mode=0o700)
+        for directory in (self.backups, parent):
+            with self.subTest(directory=directory):
+                directory.chmod(0o770)
+                try:
+                    with self.assertRaises(InstallError):
+                        installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                              PluginBackup.Reason.UPGRADE, was_active=False)
+                finally:
+                    directory.chmod(0o700)
+                self.assertEqual(list(parent.iterdir()), [])
+                self.assertFalse(PluginBackup.objects.exists())
+
     def test_backup_cleanup_keeps_replacement_parent_untouched(self):
         parent = self.backups / self.rec.slug
         moved = self.backups / "moved"
