@@ -299,8 +299,8 @@ class VersionsApi(ApiView):
             return _err(gettext("You do not have permission to approve and publish."), 403)
         except DocumentInvalid as exc:
             return _err(gettext("The layout is not complete yet; fix the items below."), 422, errors=exc.as_json())
-        except services.WorkflowError as exc:
-            return _err(str(exc), 409)
+        except services.WorkflowError:
+            return _err(gettext("Your request could not be processed."), 409)
         document.refresh_from_db()
         return JsonResponse(_state_json(document, request.user))
 
@@ -333,8 +333,8 @@ class VersionActionApi(ApiView):
             return _err(gettext("You do not have permission to approve and publish."), 403)
         except DocumentInvalid as exc:
             return _err(gettext("This version is not valid."), 422, errors=exc.as_json())
-        except services.WorkflowError as exc:
-            return _err(str(exc), 409)
+        except services.WorkflowError:
+            return _err(gettext("Your request could not be processed."), 409)
         document.refresh_from_db()
         return JsonResponse(_state_json(document, request.user))
 
@@ -350,8 +350,8 @@ class ExportApi(ApiView):
             payload = services.export_document(document, source=source, section_id=section if section else "")
         except DocumentInvalid as exc:
             return _err(gettext("This version is not valid."), 422, errors=exc.as_json())
-        except services.WorkflowError as exc:
-            return _err(str(exc), 404)
+        except services.WorkflowError:
+            return _err(gettext("Page not found"), 404)
         name = f"{document.target.slug}{'-section' if section else ''}.studio.json"
         response = HttpResponse(json.dumps(payload, ensure_ascii=False, indent=1), content_type="application/json; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="{name}"'
@@ -372,8 +372,8 @@ class ImportApi(ApiView):
             return _err(str(exc))
         except DocumentInvalid as exc:
             return _err(gettext("The file is not a valid Studio layout."), 422, errors=exc.as_json())
-        except services.WorkflowError as exc:
-            return _err(str(exc), 422)
+        except services.WorkflowError:
+            return _err(gettext("The file is not a valid Studio layout."), 422)
         state = _state_json(document, request.user)
         state["clearedMedia"] = cleared
         return JsonResponse(state)

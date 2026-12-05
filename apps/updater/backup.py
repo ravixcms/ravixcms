@@ -45,12 +45,16 @@ def managed_child(root: Path, name: str) -> Path:
     return path
 
 
+def _sha256_stream(stream) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    with open(path, "rb") as stream:
+        return _sha256_stream(stream)
 
 
 # ------------------------------------------------------------------ دیتابیس
@@ -269,7 +273,7 @@ def _open_backup_stream(path: Path, expected_sha256):
                 remaining -= len(chunk)
             snapshot.flush()
             snapshot.seek(0)
-            if hashlib.file_digest(snapshot, "sha256").hexdigest() != expected_sha256:
+            if _sha256_stream(snapshot) != expected_sha256:
                 raise UpdateError(invalid)
             snapshot.seek(0)
             yield snapshot
@@ -384,7 +388,9 @@ def verify_backup(info: dict) -> Path:
         fields.append(("db_file", "db_sha256"))
     for key, sha in fields:
         f = managed_child(d, info.get(key))
-        if not f.is_file() or sha256_file(f) != info.get(sha):
+        with _open_backup_stream(f, None) as stream:
+            actual = _sha256_stream(stream)
+        if actual != info.get(sha):
             raise UpdateError((gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": info[key]}))
     return d
 

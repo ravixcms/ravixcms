@@ -23,6 +23,24 @@ class SecurityBoundaryTests(SimpleTestCase):
         self.assertNotIn("sample", logs.sanitize(message, limit=35))
         self.assertEqual(logs.sanitize("x" * 4096, limit=5).splitlines()[0], "xxxxx")
 
+    def test_final_error_line_keeps_a_qualified_diagnostic(self):
+        message = "  django.db.IntegrityError: rejected row"
+        self.assertEqual(logs.final_error_line("Traceback\n" + message + "\nrunner stopped"), message.strip())
+        self.assertEqual(logs.final_error_line("fallback\n  ValueError: invalid value"), "ValueError: invalid value")
+
+    def test_verify_backup_checks_a_regular_file_and_digest(self):
+        with tempfile.TemporaryDirectory() as tmp, self.settings(RAVIX_UPDATE_BACKUP_DIR=tmp):
+            directory = Path(tmp) / "backup"
+            directory.mkdir()
+            archive = directory / "files.tar.gz"
+            archive.write_bytes(b"synthetic backup")
+            info = {"dir": directory.name, "backend": "none", "files_archive": archive.name,
+                    "files_sha256": backup.sha256_file(archive)}
+            self.assertEqual(backup.verify_backup(info), directory)
+            info["files_sha256"] = "0" * 64
+            with self.assertRaises(UpdateError):
+                backup.verify_backup(info)
+
     def test_log_processing_has_a_bounded_runtime_for_large_fields(self):
         code = """
 import django
@@ -105,7 +123,7 @@ assert perf_counter() - started < 3
                 self.assertFalse(os.path.samestat(archive.stat(), os.fstat(stream.fileno())))
                 if os.name == "posix":
                     self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o077, 0)
-                self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), expected)
+                self.assertEqual(hashlib.sha256(stream.read()).hexdigest(), expected)
             with self.assertRaises(UpdateError), backup._open_backup_stream(archive, "0" * 64):
                 self.fail("unverified bytes were returned")
 
@@ -118,15 +136,15 @@ assert perf_counter() - started < 3
                 info.size = 2
                 tar.addfile(info, io.BytesIO(b"ok"))
             expected = backup.sha256_file(archive)
-            digest = hashlib.file_digest
+            digest = backup._sha256_stream
 
-            def replace_path(stream, algorithm):
-                result = digest(stream, algorithm)
+            def replace_path(stream):
+                result = digest(stream)
                 archive.rename(root / "original.tar.gz")
                 archive.write_bytes(b"replacement")
                 return result
 
-            with patch.object(backup.hashlib, "file_digest", side_effect=replace_path):
+            with patch.object(backup, "_sha256_stream", side_effect=replace_path):
                 backup.extract_archive(archive, root / "restored", expected_sha256=expected)
             self.assertEqual((root / "restored/verified.txt").read_bytes(), b"ok")
             self.assertEqual(archive.read_bytes(), b"replacement")

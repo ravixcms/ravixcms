@@ -202,6 +202,21 @@ class EditorFlowTests(StudioBase):
         self.assertIsNone(state["live"])
         self.assertEqual(jpost(self.c, url, {"action": "unpublish"}).status_code, 409)
 
+    def test_workflow_errors_do_not_expose_internal_diagnostics(self):
+        doc = self.put_draft(simple_doc("flow"))
+        marker = "internal diagnostic marker"
+        cases = (
+            ("publish_draft", "api_versions", {"action": "publish"}, 409),
+            ("export_document", "api_export", None, 404),
+            ("import_into_draft", "api_import", {"payload": {}}, 422),
+        )
+        for method, route, payload, status in cases:
+            with self.subTest(route=route), patch.object(services, method, side_effect=services.WorkflowError(marker)):
+                url = reverse(f"studio:{route}", args=[doc.pk])
+                response = self.c.get(url) if payload is None else jpost(self.c, url, payload)
+                self.assertEqual(response.status_code, status)
+                self.assertNotContains(response, marker, status_code=status)
+
     def test_version_actions_restore_and_rollback(self):
         doc = self.put_draft(simple_doc("one"))
         v1 = services.publish_draft(doc.pk, self.admin)
