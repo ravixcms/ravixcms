@@ -385,20 +385,36 @@ class UpgradeRollbackTests(InstallerCase):
     def test_backup_refuses_directories_writable_by_other_accounts(self):
         if not hasattr(os, "geteuid"):
             self.skipTest("POSIX directory permissions are required")
-        self.backups.mkdir(exist_ok=True, mode=0o700)
-        parent = self.backups / self.rec.slug
+        self.backups.chmod(0o770)
+        try:
+            with self.assertRaises(InstallError):
+                installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                      PluginBackup.Reason.UPGRADE, was_active=False)
+        finally:
+            self.backups.chmod(0o700)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_legacy_backup_permissions_and_rollback(self):
+        self.upgrade()
+        item = PluginBackup.objects.get()
+        self.assertRegex(item.archive, r"^backup-[0-9a-f]{32}\.zip$")
+        parent = self.backups / item.slug
         parent.mkdir(mode=0o700)
-        for directory in (self.backups, parent):
-            with self.subTest(directory=directory):
-                directory.chmod(0o770)
-                try:
-                    with self.assertRaises(InstallError):
-                        installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
-                                              PluginBackup.Reason.UPGRADE, was_active=False)
-                finally:
-                    directory.chmod(0o700)
-                self.assertEqual(list(parent.iterdir()), [])
-                self.assertFalse(PluginBackup.objects.exists())
+        original = self.backups / item.archive
+        item.archive = f"{item.slug}/previous.zip"
+        original.rename(self.backups / item.archive)
+        item.save(update_fields=["archive"])
+        parent.chmod(0o770)
+        try:
+            with self.assertRaises(InstallError):
+                installer._archive_bytes(item)
+        finally:
+            parent.chmod(0o700)
+        installer.rollback(item.pk, self.admin)
+        self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)
+        installer._remove_backup(item)
+        self.assertFalse((parent / "previous.zip").exists())
 
     def test_restore_refuses_archive_writable_by_other_accounts(self):
         if not hasattr(os, "geteuid"):
@@ -424,8 +440,9 @@ class UpgradeRollbackTests(InstallerCase):
         self.assertTrue(PluginBackup.objects.filter(pk=item.pk).exists())
 
     def test_backup_cleanup_keeps_replacement_parent_untouched(self):
-        parent = self.backups / self.rec.slug
-        moved = self.backups / "moved"
+        parent = self.backups
+        moved = self.backups.with_name(self.backups.name + "-moved")
+        self.addCleanup(__import__("shutil").rmtree, moved, True)
         digest = hashlib.file_digest
 
         def replace_parent(stream, algorithm):
@@ -449,7 +466,7 @@ class UpgradeRollbackTests(InstallerCase):
             with self.assertRaises(KeyboardInterrupt):
                 installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
                                       PluginBackup.Reason.UPGRADE, was_active=False)
-        self.assertEqual(list((self.backups / self.rec.slug).iterdir()), [])
+        self.assertEqual(list(self.backups.iterdir()), [])
         self.assertFalse(PluginBackup.objects.exists())
 
     def test_backup_creation_refuses_missing_descriptor_capabilities(self):
@@ -578,7 +595,7 @@ class UpgradeRollbackTests(InstallerCase):
                 self.upgrade(v)
                 services.approve_update("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
         self.assertEqual(PluginBackup.objects.count(), 2)
-        self.assertEqual(len(list((self.backups / "demo_pkg").iterdir())), 2)
+        self.assertEqual(len(list(self.backups.glob("backup-*.zip"))), 2)
 
 
 class MigrationRollbackTests(InstallerCase):

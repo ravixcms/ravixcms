@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import zipfile
+import zlib
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -22,6 +23,9 @@ from .sources import MAX_INDEX, parse_index
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
 ALLOWED = re.compile(r"^(index\.json|index\.json\.sig|ravix-(core|theme|plugin)-[A-Za-z0-9._-]+\.zip)$")
 MAX_FILES = 12
+_MEMBER_ERRORS = (OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error)
+if zipfile.lzma is not None:
+    _MEMBER_ERRORS += (zipfile.lzma.LZMAError,)
 
 
 def new_folder(prefix: str = "upload"):
@@ -93,7 +97,7 @@ class BundleSource:
         try:
             with self.archive.open(member) as stream:
                 data = stream.read(limit + 1)
-        except (OSError, EOFError, RuntimeError, zipfile.BadZipFile) as exc:
+        except _MEMBER_ERRORS as exc:
             raise UpdateError(gettext("Invalid update bundle member.")) from exc
         if len(data) > limit or len(data) != member.file_size:
             raise UpdateError(gettext("Invalid update bundle member."))

@@ -239,16 +239,23 @@ def _applied_last_migration(slug) -> str:
     return MigrationRecorder.Migration.objects.filter(app=f"plugin_{slug}").order_by("-id").values_list("name", flat=True).first() or ""
 
 
-def _backup_names(slug: str, archive: str) -> tuple[str, str]:
+def _backup_names(slug: str, archive: str) -> tuple[str | None, str]:
+    if not SLUG_RE.fullmatch(slug):
+        raise InstallError(gettext("The backup path is invalid."))
     name = Path(archive).name
-    if not SLUG_RE.fullmatch(slug) or archive != f"{slug}/{name}" or not name.endswith(".zip") or "\\" in name:
+    if (archive == name and name.startswith("backup-") and name.endswith(".zip")
+            and len(name) == 43 and all(c in "0123456789abcdef" for c in name[7:-4])):
+        return None, name
+    if archive != f"{slug}/{name}" or not name.endswith(".zip") or "\\" in name:
         raise InstallError(gettext("The backup path is invalid."))
     return slug, name
 
 
 @contextmanager
 def _open_backup_parent(slug: str, archive: str, *, create=False):
-    slug, name = _backup_names(slug, archive)
+    legacy_parent, name = _backup_names(slug, archive)
+    if create and legacy_parent is not None:
+        raise InstallError(gettext("The backup path is invalid."))
     required = {os.open, os.mkdir, os.stat, os.unlink}
     if (os.name != "posix" or not hasattr(os, "geteuid") or not hasattr(os, "O_DIRECTORY")
             or not hasattr(os, "O_NONBLOCK") or not getattr(os, "O_NOFOLLOW", 0)
@@ -266,7 +273,7 @@ def _open_backup_parent(slug: str, archive: str, *, create=False):
         stack.callback(os.close, directory_fd)
         if os.fstat(directory_fd).st_mode & 0o022:
             raise InstallError(gettext("The backup path is invalid."))
-        for index, part in enumerate((*parts, slug)):
+        for index, part in enumerate(parts):
             private = index >= len(parts) - 1
             if create and private:
                 try:
@@ -281,13 +288,18 @@ def _open_backup_parent(slug: str, archive: str, *, create=False):
             if info.st_uid not in owners or (info.st_mode & 0o022 and not sticky_parent):
                 raise InstallError(gettext("The backup path is invalid."))
             directory_fd = child_fd
+        if legacy_parent is not None:
+            directory_fd = os.open(legacy_parent, flags, dir_fd=directory_fd)
+            stack.callback(os.close, directory_fd)
+            info = os.fstat(directory_fd)
+            if info.st_uid != uid or info.st_mode & 0o022:
+                raise InstallError(gettext("The backup path is invalid."))
         yield directory_fd, name
 
 
 def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_active: bool) -> PluginBackup:
     slug = rec.slug
-    name = f"{slug}-{rec.version}-{timezone.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}.zip"
-    archive = f"{slug}/{name}"
+    archive = f"backup-{uuid.uuid4().hex}.zip"
     try:
         with _open_backup_parent(slug, archive, create=True) as (parent_fd, target):
             created_stat = None

@@ -2,6 +2,7 @@
 import io
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -108,6 +109,44 @@ class UploadViewTests(UpdaterCase):
         self.assertEqual(seen["package"], files[entry["download_url"]])
         self.assertIsNone(seen["source"].archive.fp)
 
+    def _post_with_fixture_backend(self, files, **kwargs):
+        apply_core = pipeline.apply_core
+
+        def apply(version, user, **options):
+            return apply_core(version, user, db_backend=self.db, runner=self.runner, root=self.root, **options)
+
+        with (override_settings(RAVIX_UPDATE_REQUIRE_SIGNED_INDEX=True),
+              mock.patch.object(pipeline, "apply_core", side_effect=apply)):
+            return self.post(self.superadmin, bundle(files), **kwargs)
+
+    def test_signed_bundle_updates_the_installed_version(self):
+        self.publish("0.7.0", sign_index=True)
+        files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.is_file()}
+        result = self._post_with_fixture_backend(files)
+        self.assertEqual(result.status_code, 302)
+        self.assertEqual(self.disk(), "0.7.0")
+
+    def test_package_digest_mismatch_leaves_installed_version_unchanged(self):
+        entry = self.publish("0.7.0", sign_index=True)
+        files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.is_file()}
+        name = entry["download_url"]
+        files[name] = bytes([files[name][0] ^ 1]) + files[name][1:]
+        self._post_with_fixture_backend(files, follow=True)
+        self.assertEqual(self.disk(), "0.6.1")
+        run = UpdateRun.objects.get()
+        self.assertNotEqual(run.sha256, entry["sha256"])
+        self.assertIn("download", [step["name"] for step in run.steps])
+        self.assertNotIn("checksum", [step["name"] for step in run.steps])
+        self.assertNotEqual(run.status, "succeeded")
+
+    def test_invalid_bundle_member_cannot_reach_the_update_pipeline(self):
+        for files in ({"index.json": "{}", "unexpected.txt": "data"},
+                      {"index.json": "{}", "ravix-core-1.zip": "x" * 250}):
+            with (override_settings(RAVIX_UPDATE_MAX_PACKAGE_BYTES=100),
+                  mock.patch.object(pipeline, "apply_core") as apply):
+                self.post(self.superadmin, bundle(files))
+            apply.assert_not_called()
+
     def test_a_bundle_signed_with_an_unknown_key_is_refused_by_the_pipeline(self):
         from .helpers import OTHER_SEED
 
@@ -116,6 +155,27 @@ class UploadViewTests(UpdaterCase):
         r = self.post(self.superadmin, bundle(files), follow=True)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.disk(), "0.6.1")  # nothing changed on disk
+
+class BundleSourceTests(SimpleTestCase):
+    def test_declared_member_size_is_checked_before_reading(self):
+        with zipfile.ZipFile(bundle({"index.json": "{}", "ravix-core-1.zip": "data"})) as archive:
+            source = work.BundleSource(archive, max_total=100)
+            with (override_settings(RAVIX_UPDATE_MAX_PACKAGE_BYTES=3),
+                  mock.patch.object(archive, "open") as read,
+                  self.assertRaises(UpdateError)):
+                source.download({"download_url": "ravix-core-1.zip"})
+            read.assert_not_called()
+
+    def test_decompression_errors_become_update_errors(self):
+        with zipfile.ZipFile(bundle({"index.json": "{}"})) as archive:
+            source = work.BundleSource(archive, max_total=100)
+            for problem in (zlib.error("fixture"), zipfile.BadZipFile("fixture"), NotImplementedError("fixture")):
+                with (self.subTest(problem=type(problem)), mock.patch.object(archive, "open", side_effect=problem),
+                      self.assertRaises(UpdateError) as error):
+                    source.index()
+                self.assertIs(error.exception.__cause__, problem)
+
+
 
 
 class RestartTests(SimpleTestCase):
