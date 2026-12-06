@@ -10,7 +10,7 @@
 ارتقا: قفل ← پشتیبان zip (با SHA-256) ← جایگزینی اتمی ← افزونه تا تأیید مجدد غیرفعال می‌ماند. بازگشت: همان پشتیبان.
 """
 from apps.core.clilang import cli_gettext
-from apps.core.managed_fs import directory, rename_noreplace
+from apps.core.managed_fs import directory, entry_info, exchange_entries, rename_noreplace
 from django.utils.translation import gettext
 import hashlib
 import logging
@@ -378,19 +378,57 @@ def _deactivate_quietly(rec):
     state.invalidate()
 
 
+class SwapNeedsRecovery(InstallError):
+    """Both copies must be retained for operator review."""
+
+
+def _check_exchange_support(staging: Path):
+    # Probe the same filesystem before changing plugin state or DB migrations.
+    try:
+        with tempfile.TemporaryDirectory(prefix=".exchange-", dir=staging) as probe:
+            with directory(Path(probe)) as fd:
+                os.mkdir("first", 0o700, dir_fd=fd)
+                os.mkdir("second", 0o700, dir_fd=fd)
+                exchange_entries("first", "second", src_dir_fd=fd, dst_dir_fd=fd)
+    except OSError as exc:
+        raise InstallError(gettext("Replacement failed (no change): %(strerror)s") % {"strerror": exc.strerror}) from exc
+
+
+def _staging_identity(path: Path):
+    with directory(path) as fd:
+        return os.fstat(fd)
+
+
+def _cleanup_staging(path: Path, identity):
+    try:
+        with directory(path.parent) as parent:
+            if os.path.samestat(identity, entry_info(parent, path.name)):
+                shutil.rmtree(path.name, dir_fd=parent)
+    except OSError:
+        logger.warning("Could not safely remove plugin staging directory %s", path)
+
+
 def _swap(target: Path, new_dir: Path, root: Path):
-    """target را کنار می‌گذارد و new_dir را اتمی جایش می‌نشاند؛ در خطا وضعیت اولیه برمی‌گردد."""
-    old = root / f".old-{target.name}-{uuid.uuid4().hex[:6]}"
-    try:
-        os.rename(target, old)
-    except OSError as exc:
-        raise InstallError((gettext("Replacement failed (no change): %(strerror)s") % {"strerror": exc.strerror}))
-    try:
-        os.rename(new_dir, target)
-    except OSError as exc:
-        os.rename(old, target)
-        raise InstallError((gettext("Replacement failed and the previous version was restored: %(strerror)s") % {"strerror": exc.strerror}))
-    shutil.rmtree(old, ignore_errors=True)
+    # The caller retains the staging directory if verification after exchange fails.
+    with directory(root) as root_fd, directory(new_dir.parent) as staged_fd:
+        original = entry_info(root_fd, target.name)
+        incoming = entry_info(staged_fd, new_dir.name)
+        if not (stat.S_ISDIR(original.st_mode) and stat.S_ISDIR(incoming.st_mode)):
+            raise InstallError(gettext("The plugin folder could not be read."))
+        try:
+            exchange_entries(new_dir.name, target.name, src_dir_fd=staged_fd, dst_dir_fd=root_fd)
+        except OSError as exc:
+            raise InstallError(gettext("Replacement failed (no change): %(strerror)s") % {"strerror": exc.strerror}) from exc
+        try:
+            with directory(root) as visible_root, directory(new_dir.parent) as visible_staging:
+                if not (os.path.samestat(os.fstat(root_fd), os.fstat(visible_root))
+                        and os.path.samestat(os.fstat(staged_fd), os.fstat(visible_staging))
+                        and os.path.samestat(original, entry_info(staged_fd, new_dir.name))
+                        and os.path.samestat(incoming, entry_info(root_fd, target.name))):
+                    raise OSError("Plugin exchange identity changed")
+        except OSError as exc:
+            logger.error("Review plugin replacement before cleanup: %s", new_dir.parent)
+            raise SwapNeedsRecovery(gettext("Your request could not be processed.")) from exc
 
 
 def upgrade(staged: Staged, user) -> PluginBackup:
@@ -413,17 +451,25 @@ def upgrade(staged: Staged, user) -> PluginBackup:
         was_active = rec.is_active
         backup = make_backup(rec, target, user, PluginBackup.Reason.UPGRADE, was_active=was_active)
         tmp = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+        staging_identity = _staging_identity(tmp)
+        preserve_staging = False
         try:
             pdir = _extract_verified(staged, tmp)
+            _check_exchange_support(tmp)
             if was_active:
                 _deactivate_quietly(rec)
             try:
                 _swap(target, pdir, root)
+            except SwapNeedsRecovery:
+                raise
             except InstallError:
                 if was_active:
                     PluginRecord.objects.filter(pk=rec.pk).update(is_active=True)
                     state.invalidate()
                 raise
+        except SwapNeedsRecovery:
+            preserve_staging = True
+            raise
         except InstallError:
             try:
                 _remove_backup(backup)
@@ -431,7 +477,8 @@ def upgrade(staged: Staged, user) -> PluginBackup:
                 logger.warning("Could not clean up plugin backup record %s.", backup.pk)
             raise
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if not preserve_staging:
+                _cleanup_staging(tmp, staging_identity)
         registry.unload(slug)
         _record_package(staged, user)
         _prune_backups(slug)
@@ -456,6 +503,8 @@ def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
         root = install_root()
         rec = PluginRecord.objects.filter(slug=slug).first()
         tmp = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+        staging_identity = _staging_identity(tmp)
+        preserve_staging = False
         try:
             try:
                 name = extract_to(data, tmp)
@@ -483,6 +532,7 @@ def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
             needs_reverse = bool(rec.manifest.get("models")) and applied != b.last_migration and current_fp_ok
             if needs_reverse and not confirm_data_loss:
                 raise InstallError(gettext("Rolling back must reverse the database migrations of the newer version and the data they added will be deleted. After taking a database backup, tick the confirmation option."))
+            _check_exchange_support(tmp)
             if rec.is_active:
                 _deactivate_quietly(rec)
             if needs_reverse:
@@ -504,8 +554,12 @@ def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
             b.restored_at = timezone.now()
             b.save(update_fields=["restored_at"])
             events.log_event(slug, "rollback", (gettext("Rolled back to version %(version)s. The plugin is disabled; enable it again after review.") % {"version": b.version}), actor=user)
+        except SwapNeedsRecovery:
+            preserve_staging = True
+            raise
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if not preserve_staging:
+                _cleanup_staging(tmp, staging_identity)
     return b
 
 

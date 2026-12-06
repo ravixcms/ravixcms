@@ -47,6 +47,15 @@ def entry_info(fd, name):
 
 def rename_noreplace(source, destination, *, src_dir_fd, dst_dir_fd):
     """Move a single entry atomically, refusing every existing destination."""
+    _rename_linux(source, destination, src_dir_fd, dst_dir_fd, 1)
+
+
+def exchange_entries(source, destination, *, src_dir_fd, dst_dir_fd):
+    """Atomically exchange two entries without an intermediate missing name."""
+    _rename_linux(source, destination, src_dir_fd, dst_dir_fd, 2)
+
+
+def _rename_linux(source, destination, src_dir_fd, dst_dir_fd, flags):
     source = os.fsencode(_component(source))
     destination = os.fsencode(_component(destination))
     if sys.platform != "linux":
@@ -57,6 +66,6 @@ def rename_noreplace(source, destination, *, src_dir_fd, dst_dir_fd):
         raise OSError(errno.ENOTSUP, "Atomic no-replace rename is unavailable") from exc
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if rename(src_dir_fd, source, dst_dir_fd, destination, 1):  # Linux RENAME_NOREPLACE
+    if rename(src_dir_fd, source, dst_dir_fd, destination, flags):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))

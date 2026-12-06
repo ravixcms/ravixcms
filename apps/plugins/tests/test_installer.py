@@ -481,20 +481,52 @@ class UpgradeRollbackTests(InstallerCase):
 
     def test_failed_swap_restores_everything(self):
         PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
-        real = os.rename
-        calls = {"n": 0}
+        real = installer.exchange_entries
 
-        def flaky(a, b):
-            calls["n"] += 1
-            if ".staging" in str(a) and str(b).endswith("demo_pkg"):  # فقط جایگذاری نسخهٔ جدید شکست می‌خورد
+        def fail_actual_exchange(a, b, **kwargs):
+            if a == "demo_pkg" and b == "demo_pkg":
                 raise OSError(5, "I/O error")
-            return real(a, b)
-        with mock.patch("apps.plugins.installer.os.rename", side_effect=flaky), self.assertRaises(InstallError):
+            return real(a, b, **kwargs)
+
+        with mock.patch.object(installer, "exchange_entries", side_effect=fail_actual_exchange), self.assertRaises(InstallError):
             self.upgrade()
         self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)  # نسخهٔ قبلی سر جایش
         self.assertTrue(PluginRecord.objects.get().is_active)  # وضعیت فعال برگشت
         self.assertFalse(PluginBackup.objects.exists())
         self.assertFalse(PluginOperationLock.objects.exists())
+
+    def test_unavailable_exchange_preserves_active_version(self):
+        PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
+        with mock.patch.object(installer, "exchange_entries", side_effect=OSError(95, "unsupported")), self.assertRaises(InstallError):
+            self.upgrade()
+        self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)
+        self.assertTrue(PluginRecord.objects.get().is_active)
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_uncertain_publication_retains_old_tree_and_backup(self):
+        PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
+        real_exchange = installer.exchange_entries
+        real_identity = installer.entry_info
+        published = False
+
+        def exchange(a, b, **kwargs):
+            nonlocal published
+            real_exchange(a, b, **kwargs)
+            published = a == "demo_pkg" and b == "demo_pkg"
+
+        def entry_info(fd, name):
+            if published:
+                raise OSError(5, "verification unavailable")
+            return real_identity(fd, name)
+
+        with (mock.patch.object(installer, "exchange_entries", side_effect=exchange),
+              mock.patch.object(installer, "entry_info", side_effect=entry_info),
+              self.assertRaises(installer.SwapNeedsRecovery)):
+            self.upgrade()
+        old, = self.tmp.glob(".staging-*/demo_pkg")
+        self.assertEqual(fingerprint(old), self.fp1)
+        self.assertFalse(PluginRecord.objects.get().is_active)
+        self.assertTrue(PluginBackup.objects.exists())
 
     def test_rollback_restores_previous_version(self):
         self.upgrade()
