@@ -269,7 +269,8 @@ def _open_backup_stream(path: Path, expected_sha256):
         raise UpdateError(invalid) from exc
     with stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid() or opened.st_mode & 0o022:
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or opened.st_uid != os.geteuid() or opened.st_mode & 0o022):
             raise UpdateError(invalid)
         if expected_sha256 is None:
             yield stream

@@ -305,7 +305,7 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
                                 or not os.path.samestat(created_stat, os.stat(
                                     published_name, dir_fd=published_fd, follow_symlinks=False))):
                             raise InstallError(gettext("The backup path is invalid."))
-            except (OSError, FingerprintError, InstallError):
+            except BaseException:  # Remove our incomplete archive even if the operation is interrupted.
                 if created_stat is not None:
                     try:
                         current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)

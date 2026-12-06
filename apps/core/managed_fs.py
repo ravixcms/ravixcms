@@ -36,7 +36,7 @@ def directory(path: Path, *, private=True):
 
 
 def _component(name):
-    if not name or name in (".", "..") or "/" in name or "\0" in name:
+    if not isinstance(name, str) or not name or name in (".", "..") or any(c in name for c in "/\\\0"):
         raise OSError(errno.EINVAL, "Expected a single directory entry")
     return name
 

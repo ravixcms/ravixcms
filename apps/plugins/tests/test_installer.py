@@ -444,6 +444,14 @@ class UpgradeRollbackTests(InstallerCase):
         self.assertFalse(PluginBackup.objects.exists())
         self.assertEqual(list(moved.iterdir()), [])
 
+    def test_backup_interruption_removes_incomplete_archive(self):
+        with mock.patch.object(installer.hashlib, "file_digest", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                      PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(list((self.backups / self.rec.slug).iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
     def test_backup_creation_refuses_missing_descriptor_capabilities(self):
         with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
             installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,

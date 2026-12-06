@@ -1,15 +1,17 @@
 """Temporary folders for an uploaded update bundle (shared hosting). The bundle is untrusted: only flat files with plain names are unpacked,
 with count and size limits; everything is then verified (SHA-256, signature) by the normal update pipeline."""
+import logging
 import os
 import re
+import shutil
 import stat
 import zipfile
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from django.utils.translation import gettext
 
-from apps.core.managed_fs import directory
+from apps.core.managed_fs import directory, entry_info
 
 from .errors import UpdateError
 
@@ -22,6 +24,30 @@ def new_folder(prefix: str = "upload"):
     from . import pipeline
 
     return pipeline._work_dir()
+
+
+@contextmanager
+def uploaded_bundle_folder():
+    """Clean up only the directory belonging to this upload."""
+    folder = new_folder()
+    with ExitStack() as stack:
+        try:
+            parent_fd = stack.enter_context(directory(folder.parent))
+            folder_fd = stack.enter_context(directory(folder))
+            identity = os.fstat(folder_fd)
+            if not os.path.samestat(identity, entry_info(parent_fd, folder.name)):
+                raise UpdateError(gettext("Invalid update bundle member."))
+        except OSError as exc:
+            raise UpdateError(gettext("Invalid update bundle member.")) from exc
+        try:
+            yield folder
+        finally:
+            try:
+                if (shutil.rmtree.avoids_symlink_attacks
+                        and os.path.samestat(identity, entry_info(parent_fd, folder.name))):
+                    shutil.rmtree(folder.name, dir_fd=parent_fd)
+            except OSError:
+                logging.getLogger(__name__).warning("Could not safely remove uploaded update work directory")
 
 
 def extract_bundle(fileobj, folder, *, max_total: int) -> None:

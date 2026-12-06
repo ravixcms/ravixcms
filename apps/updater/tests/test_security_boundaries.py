@@ -1,6 +1,8 @@
+import errno
 import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -12,7 +14,7 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from apps.core.managed_fs import directory, rename_noreplace
+from apps.core.managed_fs import directory, entry_info, rename_noreplace
 from apps.updater import backup, logs, package, work
 from apps.updater.errors import UpdateError
 
@@ -46,6 +48,49 @@ class SecurityBoundaryTests(SimpleTestCase):
                     finally:
                         path.chmod(mode)
             self.assertEqual(backup.sha256_file(archive), hashlib.sha256(b"fixture").hexdigest())
+
+    @skipUnless(os.name == "posix", "POSIX permissions required")
+    def test_backup_archive_requires_a_single_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "backup"
+            archive.write_bytes(b"fixture")
+            alias = archive.with_name("alias")
+            os.link(archive, alias)
+            with self.assertRaises(UpdateError):
+                backup.sha256_file(archive)
+            alias.unlink()
+            self.assertEqual(backup.sha256_file(archive), hashlib.sha256(b"fixture").hexdigest())
+
+    @skipUnless(os.name == "posix", "POSIX descriptor required")
+    def test_entry_info_accepts_only_portable_single_components(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "valid").touch()
+            with directory(root) as fd:
+                self.assertEqual(entry_info(fd, "valid").st_ino, (root / "valid").stat().st_ino)
+                for name in (b"valid", "", ".", "..", "folder/file", r"folder\file", "file\0"):
+                    with self.subTest(name=name), self.assertRaises(OSError) as exc:
+                        entry_info(fd, name)
+                    self.assertEqual(exc.exception.errno, errno.EINVAL)
+
+    @skipUnless(shutil.rmtree.avoids_symlink_attacks, "Safe descriptor-relative cleanup required")
+    def test_upload_cleanup_is_scoped_to_the_original_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "upload"
+            folder.mkdir()
+            with patch.object(work, "new_folder", return_value=folder):
+                with self.assertRaises(UpdateError), work.uploaded_bundle_folder() as opened:
+                    self.assertEqual(opened, folder)
+                    raise UpdateError("failed upload")
+                self.assertFalse(folder.exists())
+
+                folder.mkdir()
+                (folder / "member").write_text("keep")
+                with patch.object(work, "entry_info", side_effect=[folder.stat(), root.stat()]):
+                    with work.uploaded_bundle_folder():
+                        pass
+                self.assertEqual((folder / "member").read_text(), "keep")
 
     def test_log_redaction_preserves_unicode_and_bounds_output_after_redacting(self):
         message = "خطا: postgres://کاربر:sample-secret@db/site"
