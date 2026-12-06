@@ -57,7 +57,7 @@ class ThemeUpgrade(UpdaterCase):
         self.assertEqual((run.status, run.from_version, run.to_version), ("succeeded", "0.1.0", "0.2.0"))
         self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.2.0")
         self.assertEqual(registry.get_theme("mytheme").version, "0.2.0")
-        self.assertTrue(run.backup["dir"])
+        self.assertRegex(run.backup["dir"], r"^\d{8}-\d{6}-theme-[a-z0-9_]+$")
         self.assertFalse(UpdateLock.objects.exists())
 
     def test_registry_record_outside_theme_roots_is_rejected(self):

@@ -1,5 +1,6 @@
 """Temporary folders for an uploaded update bundle (shared hosting). The bundle is untrusted: only flat files with plain names are unpacked,
 with count and size limits; everything is then verified (SHA-256, signature) by the normal update pipeline."""
+import json
 import logging
 import os
 import re
@@ -8,12 +9,15 @@ import stat
 import zipfile
 
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
+from django.conf import settings
 from django.utils.translation import gettext
 
 from apps.core.managed_fs import directory, entry_info
 
 from .errors import UpdateError
+from .sources import MAX_INDEX, parse_index
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
 ALLOWED = re.compile(r"^(index\.json|index\.json\.sig|ravix-(core|theme|plugin)-[A-Za-z0-9._-]+\.zip)$")
@@ -50,27 +54,77 @@ def uploaded_bundle_folder():
                 logging.getLogger(__name__).warning("Could not safely remove uploaded update work directory")
 
 
+def _bundle_members(zf, max_total):
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+    if not infos or len(infos) > MAX_FILES:
+        raise UpdateError(gettext("This ZIP is not an update bundle (it must contain index.json and the package files)."))
+    if sum(i.file_size for i in infos) > max_total:
+        raise UpdateError(gettext("The package is larger than the size limit."))
+    names = {}
+    for info in infos:
+        name = info.filename
+        if "/" in name or "\\" in name or not NAME.fullmatch(name) or not ALLOWED.fullmatch(name):
+            raise UpdateError(gettext("This ZIP is not an update bundle (it must contain index.json and the package files)."))
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode not in (0, stat.S_IFREG) or info.flag_bits & 0x1:
+            raise UpdateError(gettext("Invalid update bundle member."))
+        key = name.casefold()
+        if key in names:
+            raise UpdateError(gettext("Duplicate file name in update bundle."))
+        names[key] = info
+    if "index.json" not in names or names["index.json"].filename != "index.json":
+        raise UpdateError(gettext("index.json was not found in the update source folder."))
+    return {info.filename: info for info in names.values()}
+
+
+class BundleSource:
+    """Read an uploaded bundle without publishing its member names to disk."""
+
+    kind = "directory"
+    ref = "upload:bundle"
+
+    def __init__(self, archive, *, max_total):
+        self.archive = archive
+        self.members = _bundle_members(archive, max_total)
+
+    def _read(self, member, limit):
+        if member.file_size > limit:
+            raise UpdateError(gettext("The package is larger than the size limit."))
+        try:
+            with self.archive.open(member) as stream:
+                data = stream.read(limit + 1)
+        except (OSError, EOFError, RuntimeError, zipfile.BadZipFile) as exc:
+            raise UpdateError(gettext("Invalid update bundle member.")) from exc
+        if len(data) > limit or len(data) != member.file_size:
+            raise UpdateError(gettext("Invalid update bundle member."))
+        return data
+
+    def index(self):
+        member = self.members.get("index.json")
+        if member is None:
+            raise UpdateError(gettext("index.json was not found in the update source folder."))
+        data = self._read(member, MAX_INDEX)
+        member = self.members.get("index.json.sig")
+        if member is None:
+            return parse_index(data)
+        try:
+            doc = json.loads(self._read(member, 4096))
+            sig, kid = str(doc["signature"]), str(doc["key_id"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise UpdateError(gettext("index.json.sig is not valid.")) from exc
+        return parse_index(data, sig, kid)
+
+    def download(self, entry):
+        name = Path(entry.get("download_url") or "").name
+        member = self.members.get(name)
+        if member is None or not name.endswith(".zip"):
+            raise UpdateError(gettext("The package file was not found in the source."))
+        return self._read(member, settings.RAVIX_UPDATE_MAX_PACKAGE_BYTES)
+
+
 def extract_bundle(fileobj, folder, *, max_total: int) -> None:
     with zipfile.ZipFile(fileobj) as zf, ExitStack() as stack:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if not infos or len(infos) > MAX_FILES:
-            raise UpdateError(gettext("This ZIP is not an update bundle (it must contain index.json and the package files)."))
-        if sum(i.file_size for i in infos) > max_total:
-            raise UpdateError(gettext("The package is larger than the size limit."))
-        names = set()
-        for info in infos:
-            name = info.filename
-            if "/" in name or "\\" in name or not NAME.fullmatch(name) or not ALLOWED.fullmatch(name):
-                raise UpdateError(gettext("This ZIP is not an update bundle (it must contain index.json and the package files)."))
-            mode = stat.S_IFMT(info.external_attr >> 16)
-            if mode not in (0, stat.S_IFREG) or info.flag_bits & 0x1:
-                raise UpdateError(gettext("Invalid update bundle member."))
-            key = name.casefold()
-            if key in names:
-                raise UpdateError(gettext("Duplicate file name in update bundle."))
-            names.add(key)
-        if "index.json" not in names:
-            raise UpdateError(gettext("index.json was not found in the update source folder."))
+        infos = _bundle_members(zf, max_total).values()
         invalid = gettext("Invalid update bundle member.")
         try:
             directory_fd = stack.enter_context(directory(folder))

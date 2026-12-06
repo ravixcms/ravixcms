@@ -314,16 +314,12 @@ def make_dir_archive(src: Path, dest: Path):
         os.chmod(dest, 0o600)
 
 
-def create_dir_backup(label: str, src: Path) -> dict:
-    """پشتیبان فقط-فایل از یک پوشه (برای قالب‌ها که مهاجرت دیتابیس ندارند)."""
+def create_dir_backup(src: Path) -> dict:
+    """Store a theme backup under a server-assigned directory name."""
     base = backup_dir()
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    d = managed_child(base, f"{stamp}-{label}")
-    n = 1
-    while d.exists():
-        n += 1
-        d = managed_child(base, f"{stamp}-{label}-{n}")
-    d.mkdir(mode=0o700)
+    with directory(base):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        d = Path(tempfile.mkdtemp(prefix=f"{stamp}-theme-", dir=base))
     arch = d / "files.tar.gz"
     make_dir_archive(src, arch)
     return {"dir": d.name, "files_archive": arch.name, "files_sha256": sha256_file(arch), "backend": "none"}

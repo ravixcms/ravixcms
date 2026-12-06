@@ -93,17 +93,20 @@ class UploadViewTests(UpdaterCase):
         seen = {}
 
         def fake_apply(version, user, source=None, **kw):
-            seen["files"] = sorted(p.name for p in Path(source.dir).iterdir())
-            seen["dir"] = Path(source.dir)
-            seen["index"] = source.index()["core"][0]["version"]
+            seen["source"] = source
+            selected = source.index()["core"][0]
+            seen["index"] = selected["version"]
+            seen["package"] = source.download(selected)
             return UpdateRun.objects.create(component="core", from_version="0.6.1", to_version="0.7.0", status="succeeded", restart_required=False)
 
-        with mock.patch.object(pipeline, "apply_core", side_effect=fake_apply):
+        with (mock.patch.object(pipeline, "apply_core", side_effect=fake_apply),
+              mock.patch.object(work, "new_folder") as new_folder):
             r = self.post(self.superadmin, bundle(files))
         self.assertEqual(r.status_code, 302)
-        self.assertIn("index.json", seen["files"])
+        new_folder.assert_not_called()
         self.assertEqual(seen["index"], "0.7.0")
-        self.assertFalse(seen["dir"].exists())  # the unpacked bundle is removed
+        self.assertEqual(seen["package"], files[entry["download_url"]])
+        self.assertIsNone(seen["source"].archive.fp)
 
     def test_a_bundle_signed_with_an_unknown_key_is_refused_by_the_pipeline(self):
         from .helpers import OTHER_SEED

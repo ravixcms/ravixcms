@@ -221,9 +221,9 @@ class UploadView(ManageMixin, View):
             messages.error(request, gettext("Choose the update ZIP file."))
             return redirect("updater:home")
         try:
-            with work.uploaded_bundle_folder() as folder:
-                work.extract_bundle(upload, folder, max_total=settings.RAVIX_UPDATE_MAX_PACKAGE_BYTES * 2)
-                run = pipeline.apply_core(None, request.user, source=sources.DirSource(folder))
+            with zipfile.ZipFile(upload) as archive:
+                source = work.BundleSource(archive, max_total=settings.RAVIX_UPDATE_MAX_PACKAGE_BYTES * 2)
+                run = pipeline.apply_core(None, request.user, source=source)
         except (UpdateError, zipfile.BadZipFile) as exc:
             messages.error(request, sanitize(exc) if isinstance(exc, UpdateError) else gettext("The file is not a valid ZIP."))
             _audit(request, gettext("Updating the core from an uploaded file failed"))
