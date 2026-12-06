@@ -9,6 +9,8 @@ from contextlib import ExitStack
 
 from django.utils.translation import gettext
 
+from apps.core.managed_fs import directory
+
 from .errors import UpdateError
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
@@ -43,21 +45,14 @@ def extract_bundle(fileobj, folder, *, max_total: int) -> None:
             names.add(key)
         if "index.json" not in names:
             raise UpdateError(gettext("index.json was not found in the update source folder."))
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
         invalid = gettext("Invalid update bundle member.")
-        if not (hasattr(os, "geteuid") and os.open in os.supports_dir_fd
-                and hasattr(os, "O_DIRECTORY") and nofollow):
-            raise UpdateError(invalid)
         try:
-            directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+            directory_fd = stack.enter_context(directory(folder))
         except OSError as exc:
             raise UpdateError(invalid) from exc
-        stack.callback(os.close, directory_fd)
         directory_info = os.fstat(directory_fd)
-        if directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o022:
-            raise UpdateError(invalid)
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         written = 0
         for info in infos:
             with zf.open(info) as src, os.fdopen(os.open(info.filename, flags, 0o600, dir_fd=directory_fd), "wb") as out:
@@ -67,7 +62,8 @@ def extract_bundle(fileobj, folder, *, max_total: int) -> None:
                         raise UpdateError(gettext("The package is larger than the size limit."))
                     out.write(chunk)
         try:
-            published_info = folder.lstat()
+            with directory(folder) as published_fd:
+                published_info = os.fstat(published_fd)
         except OSError as exc:
             raise UpdateError(invalid) from exc
         if not os.path.samestat(directory_info, published_info):

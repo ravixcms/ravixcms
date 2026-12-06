@@ -336,6 +336,21 @@ class PlaceAndLifecycleTests(InstallerCase):
         self.assertFalse(PluginRecord.objects.exists())
 
 
+    def test_removed_plugin_restore_preserves_an_existing_target(self):
+        self.local(pkg())
+        services.install("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
+        services.uninstall("demo_pkg", self.admin, remove_files=True)
+        backup = PluginBackup.objects.get()
+        target = self.tmp / "demo_pkg"
+        target.mkdir()
+        (target / "marker").write_text("keep")
+        with mock.patch.object(installer.discovery, "find", return_value=None), self.assertRaises(InstallError):
+            installer.rollback(backup.pk, self.admin)
+        self.assertEqual((target / "marker").read_text(), "keep")
+        backup.refresh_from_db()
+        self.assertIsNone(backup.restored_at)
+
+
 class UpgradeRollbackTests(InstallerCase):
     def setUp(self):
         super().setUp()

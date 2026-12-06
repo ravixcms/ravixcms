@@ -17,6 +17,24 @@ from apps.updater.errors import UpdateError
 
 
 class SecurityBoundaryTests(SimpleTestCase):
+    @skipUnless(os.name == "posix", "POSIX permissions required")
+    def test_backup_archive_rejects_untrusted_parent_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "backup"
+            parent.mkdir(mode=0o700)
+            archive = parent / "saved"
+            archive.write_bytes(b"fixture")
+            for path in (parent, archive):
+                with self.subTest(path=path):
+                    mode = path.stat().st_mode & 0o777
+                    path.chmod(mode | 0o020)
+                    try:
+                        with self.assertRaises(UpdateError):
+                            backup.sha256_file(archive)
+                    finally:
+                        path.chmod(mode)
+            self.assertEqual(backup.sha256_file(archive), hashlib.sha256(b"fixture").hexdigest())
+
     def test_log_redaction_preserves_unicode_and_bounds_output_after_redacting(self):
         message = "خطا: postgres://کاربر:sample-secret@db/site"
         self.assertEqual(logs.sanitize(message), "خطا: postgres://کاربر:***@db/site")

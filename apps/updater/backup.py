@@ -21,28 +21,44 @@ from pathlib import Path
 from django.conf import settings
 from django.db import connection
 
+from apps.core.managed_fs import directory, entry_info
 from .errors import UpdateBlocked, UpdateError
 from .logs import sanitize
 from .package import CORE_ENTRIES
 
 
 def backup_dir() -> Path:
-    d = Path(settings.RAVIX_UPDATE_BACKUP_DIR)
-    d.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(d, 0o700)
+    d = Path(settings.RAVIX_UPDATE_BACKUP_DIR).absolute()
+    try:
+        # Provision only the configured leaf; never create missing ancestors.
+        with directory(d.parent, private=False) as parent:
+            try:
+                os.mkdir(d.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+        with directory(d) as fd:
+            os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise UpdateError(gettext("Invalid managed backup or theme path.")) from exc
     return d
 
 
 def managed_child(root: Path, name: str) -> Path:
-    """Accept a single managed name and refuse aliases, links and escapes."""
+    """Accept a single managed name and reject an existing symlink."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+\-]*", name):
         raise UpdateError(gettext("Invalid managed backup or theme path."))
-    base = root.resolve()
-    path = base / name
-    if path.is_symlink() or path.resolve().parent != base:
-        raise UpdateError(gettext("Invalid managed backup or theme path."))
-    return path
+    try:
+        with directory(root) as fd:
+            try:
+                info = entry_info(fd, name)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(info.st_mode):
+                    raise UpdateError(gettext("Invalid managed backup or theme path."))
+    except OSError as exc:
+        raise UpdateError(gettext("Invalid managed backup or theme path.")) from exc
+    return root.absolute() / name
 
 
 def _sha256_stream(stream) -> str:
@@ -53,7 +69,7 @@ def _sha256_stream(stream) -> str:
 
 
 def sha256_file(path: Path) -> str:
-    with open(path, "rb") as stream:
+    with _open_backup_stream(path, None) as stream:
         return _sha256_stream(stream)
 
 
@@ -244,19 +260,16 @@ def make_files_archive(root: Path, dest: Path, extra: tuple = ()):
 
 @contextmanager
 def _open_backup_stream(path: Path, expected_sha256):
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     invalid = gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": path.name}
     try:
-        before = None if nofollow else path.lstat()
-        if before is not None and not stat.S_ISREG(before.st_mode):
-            raise UpdateError(invalid)
-        stream = os.fdopen(os.open(path, flags), "rb")
+        with directory(path.parent) as parent:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream = os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb")
     except OSError as exc:
         raise UpdateError(invalid) from exc
     with stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or (before is not None and not os.path.samestat(before, opened)):
+        if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid() or opened.st_mode & 0o022:
             raise UpdateError(invalid)
         if expected_sha256 is None:
             yield stream
