@@ -32,7 +32,7 @@ from . import backup as backups
 from . import lifecycle as lifecycle_mod
 from . import package, signing, sources, venvs, versions
 from .errors import UpdateBlocked, UpdateBusy, UpdateError
-from apps.core.managed_fs import directory, entry_info
+from apps.core.managed_fs import directory, entry_info, rename_noreplace
 from .logs import sanitize
 from .models import UpdateJob, UpdateLock, UpdateRun
 from .runner import SubprocessRunner
@@ -854,6 +854,9 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
                 run.recovery = gettext("Dry run: the package was downloaded and fully validated but no files were changed.")
                 finish(run, UpdateRun.Status.SUCCEEDED)
                 return run
+            with directory(target.parent) as preflight_fd:
+                preflight_parent = os.fstat(preflight_fd)
+                preflight_original = entry_info(preflight_fd, slug)
             run.backup = backups.create_dir_backup(f"theme-{slug}-{installed.version}", target)
             run.recovery = recovery_text(run)
             step(run, "backup", True, run.backup["dir"])
@@ -861,21 +864,27 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
             _set_lock(holder, f"apply-theme:{slug}")
             old = work / "old"
             old.mkdir()
-            if os.rename not in os.supports_dir_fd or not shutil.rmtree.avoids_symlink_attacks:
+            if not shutil.rmtree.avoids_symlink_attacks:
                 raise UpdateError(gettext("Invalid managed backup or theme path."))
             with directory(target.parent) as target_fd, directory(old) as old_fd, directory(tree.parent) as tree_fd:
                 original = entry_info(target_fd, slug)
                 staged = entry_info(tree_fd, tree.name)
-                if (not stat.S_ISDIR(original.st_mode) or not stat.S_ISDIR(staged.st_mode)
+                if (not os.path.samestat(preflight_parent, os.fstat(target_fd))
+                        or not os.path.samestat(preflight_original, original)
+                        or not stat.S_ISDIR(original.st_mode) or not stat.S_ISDIR(staged.st_mode)
                         or original.st_dev != os.fstat(old_fd).st_dev
                         or staged.st_dev != os.fstat(target_fd).st_dev):
                     raise UpdateError(gettext("Invalid managed backup or theme path."))
                 moved = installed_new = False
                 try:
-                    os.rename(slug, slug, src_dir_fd=target_fd, dst_dir_fd=old_fd)
+                    rename_noreplace(slug, slug, src_dir_fd=target_fd, dst_dir_fd=old_fd)
                     moved = True
-                    os.rename(tree.name, slug, src_dir_fd=tree_fd, dst_dir_fd=target_fd)
+                    if not os.path.samestat(original, entry_info(old_fd, slug)):
+                        raise UpdateError(gettext("Invalid managed backup or theme path."))
+                    rename_noreplace(tree.name, slug, src_dir_fd=tree_fd, dst_dir_fd=target_fd)
                     installed_new = True
+                    if not os.path.samestat(staged, entry_info(target_fd, slug)):
+                        raise UpdateError(gettext("Invalid managed backup or theme path."))
                     with directory(target.parent) as published_fd:
                         if not os.path.samestat(os.fstat(target_fd), os.fstat(published_fd)):
                             raise UpdateError(gettext("Invalid managed backup or theme path."))
@@ -895,15 +904,11 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
                             if installed_new:
                                 if not os.path.samestat(staged, entry_info(target_fd, slug)):
                                     raise UpdateError(gettext("Invalid managed backup or theme path."))
-                                shutil.rmtree(slug, dir_fd=target_fd)
-                            else:
-                                try:
-                                    entry_info(target_fd, slug)
-                                except FileNotFoundError:
-                                    pass
-                                else:
+                                # Preserve a tree with unexpected identity until recovery.
+                                rename_noreplace(slug, ".rejected", src_dir_fd=target_fd, dst_dir_fd=old_fd)
+                                if not os.path.samestat(staged, entry_info(old_fd, ".rejected")):
                                     raise UpdateError(gettext("Invalid managed backup or theme path."))
-                            os.rename(slug, slug, src_dir_fd=old_fd, dst_dir_fd=target_fd)
+                            rename_noreplace(slug, slug, src_dir_fd=old_fd, dst_dir_fd=target_fd)
                         registry.clear_cache()
                         with directory(target.parent) as published_fd:
                             ok = (os.path.samestat(os.fstat(target_fd), os.fstat(published_fd))

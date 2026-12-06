@@ -114,24 +114,40 @@ class ThemeUpgrade(UpdaterCase):
 
     def test_theme_swap_preserves_original_if_second_rename_fails(self):
         self.publish_theme("0.2.0")
-        original_rename = pipeline.os.rename
-        supported = pipeline.os.supports_dir_fd
+        original_rename = pipeline.rename_noreplace
         rename_count = 0
 
         def rename_with_failed_install(*args, **kwargs):
             nonlocal rename_count
-            if kwargs.get("src_dir_fd") is not None:
-                rename_count += 1
-                if rename_count == 2:
-                    raise OSError("staging rename failed")
+            rename_count += 1
+            if rename_count == 2:
+                raise OSError("staging rename failed")
             return original_rename(*args, **kwargs)
 
-        with mock.patch.object(pipeline.os, "rename", side_effect=rename_with_failed_install) as rename:
-            with mock.patch.object(pipeline.os, "supports_dir_fd", supported | {rename}), self.assertRaises(UpdateError):
-                self.apply()
+        with mock.patch.object(pipeline, "rename_noreplace", side_effect=rename_with_failed_install), self.assertRaises(UpdateError):
+            self.apply()
         self.assertEqual(rename_count, 3)
         self.assertEqual(UpdateRun.objects.first().status, "rolled_back")
         self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.1.0")
+
+    def test_failed_rollback_retains_the_original_in_work(self):
+        self.publish_theme("0.2.0")
+        original_rename = pipeline.rename_noreplace
+        rename_count = 0
+
+        def stop_after_saving_original(*args, **kwargs):
+            nonlocal rename_count
+            rename_count += 1
+            if rename_count > 1:
+                raise FileExistsError("destination unavailable")
+            return original_rename(*args, **kwargs)
+
+        with mock.patch.object(pipeline, "rename_noreplace", side_effect=stop_after_saving_original), self.assertRaises(UpdateError):
+            self.apply()
+        self.assertEqual(UpdateRun.objects.first().status, "needs_recovery")
+        marker, = (self.base / "work").glob("*/old/mytheme/static/marker.txt")
+        self.assertEqual(marker.read_text(), "0.1.0")
+        self.assertFalse(UpdateLock.objects.exists())
 
     def test_theme_requiring_other_core_rejected(self):
         self.publish_theme("0.2.0", ravix=">=9.0")

@@ -10,7 +10,7 @@
 ارتقا: قفل ← پشتیبان zip (با SHA-256) ← جایگزینی اتمی ← افزونه تا تأیید مجدد غیرفعال می‌ماند. بازگشت: همان پشتیبان.
 """
 from apps.core.clilang import cli_gettext
-from apps.core.managed_fs import directory, entry_info
+from apps.core.managed_fs import directory, rename_noreplace
 from django.utils.translation import gettext
 import hashlib
 import logging
@@ -468,16 +468,11 @@ def rollback(backup_id: int, user, *, confirm_data_loss=False) -> PluginBackup:
                 collision = gettext("A folder with this name now exists; restoring does not overwrite.")
                 if discovery.find(slug):
                     raise InstallError(collision)
-                if os.rename not in os.supports_dir_fd:
-                    raise InstallError(gettext("Your request could not be processed."))
-                with directory(root) as root_fd, directory(tmp) as staging_fd:
-                    try:
-                        entry_info(root_fd, slug)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise InstallError(collision)
-                    os.rename(old_dir.name, slug, src_dir_fd=staging_fd, dst_dir_fd=root_fd)
+                try:
+                    with directory(root) as root_fd, directory(tmp) as staging_fd:
+                        rename_noreplace(old_dir.name, slug, src_dir_fd=staging_fd, dst_dir_fd=root_fd)
+                except FileExistsError as exc:
+                    raise InstallError(collision) from exc
                 b.restored_at = timezone.now()
                 b.save(update_fields=["restored_at"])
                 events.log_event(slug, "restored_files", (gettext("The files of version %(version)s were restored from the backup (it must be installed again before use).") % {"version": b.version}), actor=user)

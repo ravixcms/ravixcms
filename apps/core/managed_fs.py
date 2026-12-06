@@ -1,6 +1,9 @@
 """Descriptor-based access to updater directories on supported POSIX hosts."""
+import ctypes
+import errno
 import os
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -32,5 +35,28 @@ def directory(path: Path, *, private=True):
         yield fd
 
 
+def _component(name):
+    if not name or name in (".", "..") or "/" in name or "\0" in name:
+        raise OSError(errno.EINVAL, "Expected a single directory entry")
+    return name
+
+
 def entry_info(fd, name):
-    return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    return os.stat(_component(name), dir_fd=fd, follow_symlinks=False)
+
+
+def rename_noreplace(source, destination, *, src_dir_fd, dst_dir_fd):
+    """Move a single entry atomically, refusing every existing destination."""
+    source = os.fsencode(_component(source))
+    destination = os.fsencode(_component(destination))
+    if sys.platform != "linux":
+        raise OSError(errno.ENOTSUP, "Atomic no-replace rename is unavailable")
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOTSUP, "Atomic no-replace rename is unavailable") from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(src_dir_fd, source, dst_dir_fd, destination, 1):  # Linux RENAME_NOREPLACE
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))

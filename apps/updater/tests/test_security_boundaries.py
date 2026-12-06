@@ -12,11 +12,23 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
+from apps.core.managed_fs import directory, rename_noreplace
 from apps.updater import backup, logs, package, work
 from apps.updater.errors import UpdateError
 
 
 class SecurityBoundaryTests(SimpleTestCase):
+    @skipUnless(sys.platform == "linux", "Linux no-replace rename required")
+    def test_descriptor_rename_does_not_replace_an_empty_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "incoming").mkdir()
+            (root / "existing").mkdir()
+            with directory(root) as fd, self.assertRaises(FileExistsError):
+                rename_noreplace("incoming", "existing", src_dir_fd=fd, dst_dir_fd=fd)
+            self.assertTrue((root / "incoming").is_dir())
+            self.assertTrue((root / "existing").is_dir())
+
     @skipUnless(os.name == "posix", "POSIX permissions required")
     def test_backup_archive_rejects_untrusted_parent_and_file(self):
         with tempfile.TemporaryDirectory() as tmp:
