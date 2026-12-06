@@ -15,6 +15,7 @@ from django.test import override_settings
 from apps.plugins import installer, services, signing, sources
 from apps.plugins.installer import InstallError
 from apps.plugins.integrity import fingerprint
+from apps.plugins.package import PackageError, extract_to
 from apps.plugins.models import PluginBackup, PluginEvent, PluginOperationLock, PluginPackage, PluginRecord, TrustedKey
 from apps.plugins.services import PluginError
 
@@ -72,6 +73,15 @@ class PackageValidationTests(InstallerCase):
         self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(slug)], [])  # هیچ ردپایی در پوشهٔ نصب
         self.assertFalse([p for p in self.tmp.iterdir() if p.name.startswith(".staging")])
         self.assertFalse(PluginRecord.objects.exists())
+
+    def test_extraction_does_not_replace_an_existing_file(self):
+        dest = self.tmp / "extraction"
+        (dest / "demo_pkg").mkdir(parents=True)
+        existing = dest / "demo_pkg" / "plugin.json"
+        existing.write_bytes(b"fixture")
+        with self.assertRaises(PackageError):
+            extract_to(pkg(), dest)
+        self.assertEqual(existing.read_bytes(), b"fixture")
 
     def test_corrupt_zip(self):
         with self.assertRaises(InstallError) as cm:
@@ -270,8 +280,10 @@ class PlaceAndLifecycleTests(InstallerCase):
                 self.assertFalse(PluginPackage.objects.exists())
 
     def test_missing_managed_file_primitives_leaves_install_and_uninstall_unchanged(self):
+        data = pkg()
+        signature, key_id = sig_for(data)
         with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
-            self.local(pkg())
+            installer.install_from_file(data, self.admin, signature=signature, key_id=key_id)
         self.assertFalse((self.tmp / "demo_pkg").exists())
         self.local(pkg())
         rec = services.install("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))

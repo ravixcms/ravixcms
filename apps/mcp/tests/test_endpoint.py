@@ -1,5 +1,6 @@
 import base64
 import json
+from dataclasses import replace
 from datetime import timedelta
 from unittest import mock
 
@@ -239,6 +240,13 @@ class ModernProtocolTests(McpTestCase):
         bad = self.rpc(self.token, "tools/call", {"name": "get_site_status", "arguments": {"x": 1}}).json()["result"]
         self.assertTrue(bad["isError"])
         self.assertIn("not a known field", bad["content"][0]["text"])
+
+    def test_tool_error_does_not_return_an_internal_diagnostic(self):
+        tool = replace(tools.get("get_site_status"), handler=mock.Mock(side_effect=tools.ToolError("private diagnostic")))
+        with mock.patch.object(tools, "get", return_value=tool):
+            result = self.rpc(self.token, "tools/call", {"name": "get_site_status"}).json()["result"]
+        self.assertTrue(result["isError"])
+        self.assertNotIn("private diagnostic", result["content"][0]["text"])
 
     def test_the_tool_needs_its_scope(self):
         narrow = self.connect(scope="content:read offline_access")  # a scope the manager has but none that opens get_site_status

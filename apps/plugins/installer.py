@@ -252,10 +252,7 @@ def _backup_names(slug: str, archive: str) -> tuple[str | None, str]:
 
 
 @contextmanager
-def _open_backup_parent(slug: str, archive: str, *, create=False):
-    legacy_parent, name = _backup_names(slug, archive)
-    if create and legacy_parent is not None:
-        raise InstallError(gettext("The backup path is invalid."))
+def _backup_root(*, create=False):
     required = {os.open, os.mkdir, os.stat, os.unlink}
     if (os.name != "posix" or not hasattr(os, "geteuid") or not hasattr(os, "O_DIRECTORY")
             or not hasattr(os, "O_NONBLOCK") or not getattr(os, "O_NOFOLLOW", 0)
@@ -288,41 +285,55 @@ def _open_backup_parent(slug: str, archive: str, *, create=False):
             if info.st_uid not in owners or (info.st_mode & 0o022 and not sticky_parent):
                 raise InstallError(gettext("The backup path is invalid."))
             directory_fd = child_fd
-        if legacy_parent is not None:
-            directory_fd = os.open(legacy_parent, flags, dir_fd=directory_fd)
-            stack.callback(os.close, directory_fd)
-            info = os.fstat(directory_fd)
-            if info.st_uid != uid or info.st_mode & 0o022:
+        yield directory_fd
+
+
+@contextmanager
+def _open_backup_parent(backup: PluginBackup):
+    legacy_parent, name = _backup_names(backup.slug, backup.archive)
+    with _backup_root() as root_fd:
+        if legacy_parent is None:
+            yield root_fd, name
+            return
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(legacy_parent, flags, dir_fd=root_fd)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 raise InstallError(gettext("The backup path is invalid."))
-        yield directory_fd, name
+            yield fd, name
+        finally:
+            os.close(fd)
 
 
 def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_active: bool) -> PluginBackup:
     slug = rec.slug
+    if not SLUG_RE.fullmatch(slug):
+        raise InstallError(gettext("The backup path is invalid."))
     archive = f"backup-{uuid.uuid4().hex}.zip"
     try:
-        with _open_backup_parent(slug, archive, create=True) as (parent_fd, target):
+        with _backup_root(create=True) as parent_fd:
             created_stat = None
             try:
                 flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                with os.fdopen(os.open(target, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:
+                with os.fdopen(os.open(archive, flags, 0o600, dir_fd=parent_fd), "w+b") as stream:
                     created_stat = os.fstat(stream.fileno())
                     with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
                         for f in iter_files(source_dir):
                             zf.write(f, f"{slug}/{f.relative_to(source_dir).as_posix()}")
                     stream.seek(0)
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    with _open_backup_parent(slug, archive) as (published_fd, published_name):
+                    with _backup_root() as published_fd:
                         if (not os.path.samestat(os.fstat(parent_fd), os.fstat(published_fd))
                                 or not os.path.samestat(created_stat, os.stat(
-                                    published_name, dir_fd=published_fd, follow_symlinks=False))):
+                                    archive, dir_fd=published_fd, follow_symlinks=False))):
                             raise InstallError(gettext("The backup path is invalid."))
             except BaseException:  # Remove our incomplete archive even if the operation is interrupted.
                 if created_stat is not None:
                     try:
-                        current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
+                        current = os.stat(archive, dir_fd=parent_fd, follow_symlinks=False)
                         if os.path.samestat(created_stat, current):
-                            os.unlink(target, dir_fd=parent_fd)
+                            os.unlink(archive, dir_fd=parent_fd)
                     except OSError:
                         pass
                 raise
@@ -338,7 +349,7 @@ def make_backup(rec: PluginRecord, source_dir: Path, user, reason: str, *, was_a
 
 def _remove_backup(b: PluginBackup):
     try:
-        with _open_backup_parent(b.slug, b.archive) as (parent_fd, name):
+        with _open_backup_parent(b) as (parent_fd, name):
             os.unlink(name, dir_fd=parent_fd)
     except FileNotFoundError:
         pass
@@ -356,7 +367,7 @@ def _prune_backups(slug):
 
 def _archive_bytes(b: PluginBackup) -> bytes:
     try:
-        with _open_backup_parent(b.slug, b.archive) as (parent_fd, name):
+        with _open_backup_parent(b) as (parent_fd, name):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(name, flags, dir_fd=parent_fd), "rb") as stream:
                 info = os.fstat(stream.fileno())

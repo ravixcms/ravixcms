@@ -633,6 +633,23 @@ class JobTests(UpdaterCase):
         jobs.claim_next()
         self.assertFalse(jobs.cancel(job2.pk))
 
+    def test_cancel_does_not_remove_a_marker_without_a_queued_job(self):
+        job = jobs.enqueue(None, self.admin)
+        marker = self.jobs / "queue" / str(job.pk)
+        UpdateJob.objects.filter(pk=job.pk).update(status=UpdateJob.Status.RUNNING)
+        self.assertFalse(jobs.cancel(job.pk))
+        self.assertTrue(marker.exists())
+
+    def test_cancel_does_not_follow_a_replaced_queue_directory(self):
+        job = jobs.enqueue(None, self.admin)
+        queue = self.jobs / "queue"
+        external = self.jobs / "other"
+        queue.rename(external)
+        queue.symlink_to(external, target_is_directory=True)
+        with self.assertLogs("apps.updater.jobs", level="WARNING"):
+            self.assertTrue(jobs.cancel(job.pk))
+        self.assertTrue((external / str(job.pk)).is_file())
+
     def test_a_job_is_claimed_once(self):
         job = jobs.enqueue(None, self.admin)
         first = jobs.claim_next()

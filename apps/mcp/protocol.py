@@ -145,11 +145,11 @@ def _call_tool(era: str, params: dict, ctx: tools.Context) -> dict:
     try:
         schema.validate(arguments, tool.input_schema)
     except schema.Invalid as exc:
-        return _complete(era, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
+        return _complete(era, {"content": [{"type": "text", "text": exc.public_message}], "isError": True})
     try:
         data = tool.handler(ctx, arguments) if tool.input_schema.get("properties") else tool.handler(ctx)
-    except tools.ToolError as exc:
-        return _complete(era, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
+    except tools.ToolError:
+        return _complete(era, {"content": [{"type": "text", "text": "The tool could not complete the request."}], "isError": True})
     # The data is returned exactly as the site holds it: nothing is added to it and nothing in it is treated as an instruction.
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
     return _complete(era, {"content": [{"type": "text", "text": text}], "structuredContent": data, "isError": False})
