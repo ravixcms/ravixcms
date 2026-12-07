@@ -1,6 +1,7 @@
 """منطق مخزن: ناشر مجاز، آپلود/انتشار نسخه، سازگاری، جست‌وجو. همهٔ بررسی‌های دسترسی اینجا (و در لایهٔ view) انجام می‌شود."""
 from django.utils.translation import gettext
 import hashlib
+import logging
 from dataclasses import dataclass
 
 from django.conf import settings
@@ -16,8 +17,19 @@ from .models import Category, HubPlugin, HubVersion, Publisher, PublisherToken
 from .packages import Inspected, PackageError, inspect
 
 
+logger = logging.getLogger(__name__)
+
+
 class HubError(Exception):
     pass
+
+
+class PublicHubError(HubError):
+    """A deliberate, client-actionable message selected by the service."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.public_message = message
 
 
 # ------------------------------------------------------------------ ناشر
@@ -89,19 +101,19 @@ def search(q="", category="", compatible=False):
 # ------------------------------------------------------------------ آپلود و چرخهٔ نسخه
 def _check_ownership(plugin, publisher):
     if plugin.publisher_id != publisher.pk:
-        raise HubError(gettext("This identifier belongs to another publisher."))
+        raise PublicHubError(gettext("This identifier belongs to another publisher."))
 
 
 @transaction.atomic
 def upload_version(publisher: Publisher, user, data: bytes, *, changelog="", publish=False) -> HubVersion:
     if publisher is None or not publisher.is_active:
-        raise HubError(gettext("Only authorized publishers can publish plugins."))
+        raise PublicHubError(gettext("Only authorized publishers can publish plugins."))
     if not settings.RAVIX_REGISTRY_ENABLED:
-        raise HubError(gettext("The registry is disabled."))
+        raise PublicHubError(gettext("The registry is disabled."))
     try:
         info: Inspected = inspect(data)
     except PackageError as exc:
-        raise HubError(str(exc))
+        raise PublicHubError(gettext("The package is not valid: %(exc)s") % {"exc": gettext("Invalid request")}) from exc
     m = info.manifest
     plugin = HubPlugin.objects.select_for_update().filter(slug=m.slug).first()
     if plugin is None:
@@ -111,14 +123,14 @@ def upload_version(publisher: Publisher, user, data: bytes, *, changelog="", pub
     else:
         _check_ownership(plugin, publisher)
     if HubVersion.objects.filter(plugin=plugin, version=m.version).exists():
-        raise HubError((gettext("Version %(version)s is already registered; versions are immutable. Create a new version.") % {"version": m.version}))
+        raise PublicHubError((gettext("Version %(version)s is already registered; versions are immutable. Create a new version.") % {"version": m.version}))
     ver = HubVersion(plugin=plugin, version=m.version, manifest=info.raw_manifest, sha256=info.sha256, fingerprint=info.fingerprint, size=info.size,
                      ravin_spec=m.ravix, api_version=m.api_version, changelog=(changelog or "")[:5000], uploaded_by=user)
     ver.package.save(f"{m.slug}-{m.version}.zip", ContentFile(info.data), save=False)
     try:
         ver.save()
     except IntegrityError:
-        raise HubError(gettext("Duplicate version."))
+        raise PublicHubError(gettext("Duplicate version."))
     if publish:
         publish_version(ver, publisher)
     return ver
@@ -128,11 +140,11 @@ def publish_version(ver: HubVersion, publisher: Publisher, *, is_admin=False):
     if not is_admin:
         _check_ownership(ver.plugin, publisher)
         if not publisher.is_active:
-            raise HubError(gettext("Only authorized publishers can publish plugins."))
+            raise PublicHubError(gettext("Only authorized publishers can publish plugins."))
     if ver.status == HubVersion.Status.PUBLISHED:
         return ver
     if ver.status == HubVersion.Status.YANKED:
-        raise HubError(gettext("A withdrawn version cannot be published again; create a new version."))
+        raise PublicHubError(gettext("A withdrawn version cannot be published again; create a new version."))
     # بازبینی تمامیت فایل ذخیره‌شده پیش از انتشار
     ver.package.open("rb")
     try:
@@ -140,7 +152,7 @@ def publish_version(ver: HubVersion, publisher: Publisher, *, is_admin=False):
     finally:
         ver.package.close()
     if actual != ver.sha256:
-        raise HubError(gettext("The integrity of the stored file could not be verified (SHA-256 mismatch)."))
+        raise PublicHubError(gettext("The integrity of the stored file could not be verified (SHA-256 mismatch)."))
     sign_version(ver)
     ver.status = HubVersion.Status.PUBLISHED
     ver.published_at = timezone.now()
@@ -158,7 +170,9 @@ def sign_version(ver: HubVersion) -> bool:
             return False
         ver.signature, ver.signature_key_id = signing.sign(seed, ver.plugin.slug, ver.version, ver.sha256, ver.fingerprint)
     except (signing.SigningError, ValueError) as exc:
-        raise HubError((gettext("Signing the version failed (check the registry signing key): %(exc)s") % {"exc": exc}))
+        error_type = type(exc).__name__
+        logger.error("Registry signing failed for version %s (%s)", ver.pk, error_type)
+        raise PublicHubError(gettext("Signing the version failed (check the registry signing key): %(exc)s") % {"exc": gettext("Internal error")}) from None
     return True
 
 
@@ -174,6 +188,6 @@ def yank_version(ver: HubVersion, publisher: Publisher | None, reason="", *, is_
 def delete_draft(ver: HubVersion, publisher: Publisher):
     _check_ownership(ver.plugin, publisher)
     if ver.status != HubVersion.Status.DRAFT:
-        raise HubError(gettext("Only drafts can be deleted; “withdraw” a published version instead."))
+        raise PublicHubError(gettext("Only drafts can be deleted; “withdraw” a published version instead."))
     ver.package.delete(save=False)
     ver.delete()

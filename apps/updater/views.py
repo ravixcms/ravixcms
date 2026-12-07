@@ -212,7 +212,6 @@ class UploadView(ManageMixin, View):
     same migrate step and the same automatic rollback."""
 
     def post(self, request):
-        import shutil
         import zipfile
 
         from . import work
@@ -221,19 +220,15 @@ class UploadView(ManageMixin, View):
         if upload is None:
             messages.error(request, gettext("Choose the update ZIP file."))
             return redirect("updater:home")
-        folder = None
         try:
-            folder = work.new_folder("upload")
-            work.extract_bundle(upload, folder, max_total=settings.RAVIX_UPDATE_MAX_PACKAGE_BYTES * 2)
-            run = pipeline.apply_core(None, request.user, source=sources.DirSource(folder))
+            with zipfile.ZipFile(upload) as archive:
+                source = work.BundleSource(archive, max_total=settings.RAVIX_UPDATE_MAX_PACKAGE_BYTES * 2)
+                run = pipeline.apply_core(None, request.user, source=source)
         except (UpdateError, zipfile.BadZipFile) as exc:
             messages.error(request, sanitize(exc) if isinstance(exc, UpdateError) else gettext("The file is not a valid ZIP."))
             _audit(request, gettext("Updating the core from an uploaded file failed"))
             last = UpdateRun.objects.first()
             return redirect("updater:run", pk=last.pk) if last and last.status != "running" and last.started_at > timezone.now() - timedelta(minutes=5) else redirect("updater:home")
-        finally:
-            if folder is not None:
-                shutil.rmtree(folder, ignore_errors=True)
         _audit(request, (gettext("Updated core to %(to_version)s from an uploaded file") % {"to_version": run.to_version}))
         messages.success(request, (gettext("Update completed.%(value)s") % {"value": (gettext(" Restart the service.") if run.restart_required else "")}))
         return redirect("updater:run", pk=run.pk)

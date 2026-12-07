@@ -1,5 +1,6 @@
 import base64
 import json
+from dataclasses import replace
 from datetime import timedelta
 from unittest import mock
 
@@ -121,6 +122,8 @@ class AccessTests(McpTestCase):
         self.assertEqual((batch.status_code, batch.json()["error"]["code"]), (400, -32600))
 
     def test_calls_are_rate_limited_per_connection(self):
+        clock = self.enterContext(mock.patch("apps.mcp.ratelimit.time"))
+        clock.time.return_value = 121
         data = self.connect()
         McpSettings.objects.update(rate_per_minute=10)
         codes = [self.rpc(data["access_token"], "tools/list").status_code for _ in range(12)]
@@ -130,6 +133,8 @@ class AccessTests(McpTestCase):
         self.assertIn("Retry-After", resp)
         other = self.connect()
         self.assertEqual(self.rpc(other["access_token"], "tools/list").status_code, 200)  # another connection has its own allowance
+        clock.time.return_value = 180
+        self.assertEqual(self.rpc(data["access_token"], "tools/list").status_code, 200)
 
     def test_a_person_cannot_use_somebody_elses_connection(self):
         a, b = make_user(Role.ADMIN), make_user(Role.ADMIN)
@@ -235,6 +240,13 @@ class ModernProtocolTests(McpTestCase):
         bad = self.rpc(self.token, "tools/call", {"name": "get_site_status", "arguments": {"x": 1}}).json()["result"]
         self.assertTrue(bad["isError"])
         self.assertIn("not a known field", bad["content"][0]["text"])
+
+    def test_tool_error_does_not_return_an_internal_diagnostic(self):
+        tool = replace(tools.get("get_site_status"), handler=mock.Mock(side_effect=tools.ToolError("private diagnostic")))
+        with mock.patch.object(tools, "get", return_value=tool):
+            result = self.rpc(self.token, "tools/call", {"name": "get_site_status"}).json()["result"]
+        self.assertTrue(result["isError"])
+        self.assertNotIn("private diagnostic", result["content"][0]["text"])
 
     def test_the_tool_needs_its_scope(self):
         narrow = self.connect(scope="content:read offline_access")  # a scope the manager has but none that opens get_site_status

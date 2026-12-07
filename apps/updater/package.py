@@ -53,6 +53,8 @@ def _safe_names(zf: zipfile.ZipFile):
     if len(infos) > MAX_FILES:
         raise UpdateError(gettext("The number of files in the package exceeds the allowed limit."))
     total, root = 0, None
+    entries = {}
+    parents = set()
     for info in infos:
         name = info.filename
         if "\\" in name or name.startswith("/") or "\x00" in name:
@@ -60,6 +62,12 @@ def _safe_names(zf: zipfile.ZipFile):
         parts = PurePosixPath(name).parts
         if not parts or any(p in ("..", "") for p in parts) or (len(parts[0]) == 2 and parts[0][1] == ":"):
             raise UpdateError((gettext("Unsafe path in package: %(name)s") % {"name": repr(name)}))
+        key = tuple(part.casefold() for part in parts)
+        prefixes = {key[:length] for length in range(1, len(key))}
+        if key in entries or (key in parents and not info.is_dir()) or any(entries.get(prefix) is False for prefix in prefixes):
+            raise UpdateError(gettext("Conflicting file names in package."))
+        entries[key] = info.is_dir()
+        parents.update(prefixes)
         mode = info.external_attr >> 16
         if stat.S_ISLNK(mode):
             raise UpdateError((gettext("Symbolic links are not allowed: %(name)s") % {"name": name}))

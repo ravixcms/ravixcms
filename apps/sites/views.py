@@ -6,6 +6,8 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import get_script_prefix
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.text import slugify
 from django.views import View
 
@@ -99,4 +101,8 @@ class SwitchSiteView(View):
         if site is None:
             raise PermissionDenied  # سایتی که عضوش نیست قابل انتخاب نیست
         request.session[SESSION_KEY] = site.pk
-        return redirect(request.POST.get("next") if (request.POST.get("next", "").startswith("/panel/")) else "dashboard:home")
+        target = request.POST.get("next", "")
+        panel = get_script_prefix().rstrip("/") + "/panel/"
+        if target.startswith(panel) and url_has_allowed_host_and_scheme(target, allowed_hosts=set()):
+            return redirect(target)
+        return redirect("dashboard:home")

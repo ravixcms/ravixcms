@@ -138,7 +138,7 @@ class PublicPrefixTests(TestCase):
             self.assertEqual((r.status_code, r["Location"]), (301, new), old)
 
     def test_switcher_translates_the_current_url(self):
-        r = self.client.post(reverse("set_language"), {"language": "de", "next": "/en/blog/first/"})
+        r = self.client.post(reverse("set_language"), {"language": "de", "next": "/en/blog/first/"}, HTTP_ORIGIN="http://testserver")
         self.assertEqual(r["Location"], "/de/blog/first/")
 
     # ----------------------------------------------------------- hreflang / canonical
