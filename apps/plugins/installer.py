@@ -295,11 +295,25 @@ def _open_backup_parent(backup: PluginBackup):
         if legacy_parent is None:
             yield root_fd, name
             return
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(legacy_parent, flags, dir_fd=root_fd)
+        # Match the saved slug against the pinned directory's actual entries.
+        # The identity check also rejects a different directory published during lookup.
+        if os.scandir not in os.supports_fd:
+            raise InstallError(gettext("The backup path is invalid."))
+        with os.scandir(root_fd) as entries:
+            for entry in entries:
+                if entry.name == legacy_parent:
+                    listed = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(listed.st_mode):
+                        raise InstallError(gettext("The backup path is invalid."))
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    fd = os.open(entry.name, flags, dir_fd=root_fd)
+                    break
+            else:
+                raise FileNotFoundError
         try:
             info = os.fstat(fd)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            if (not os.path.samestat(listed, info) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022):
                 raise InstallError(gettext("The backup path is invalid."))
             yield fd, name
         finally:

@@ -417,6 +417,8 @@ class UpgradeRollbackTests(InstallerCase):
         item.archive = f"{item.slug}/previous.zip"
         original.rename(self.backups / item.archive)
         item.save(update_fields=["archive"])
+        with mock.patch.object(os.path, "samestat", return_value=False), self.assertRaises(InstallError):
+            installer._archive_bytes(item)
         parent.chmod(0o770)
         try:
             with self.assertRaises(InstallError):
