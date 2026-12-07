@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import uuid
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -408,14 +409,20 @@ class UpgradeRollbackTests(InstallerCase):
         self.assertFalse(PluginBackup.objects.exists())
 
     def test_legacy_backup_permissions_and_rollback(self):
-        self.upgrade()
+        backup_id = uuid.UUID("11111111-2222-4333-8444-555555555555")
+        with mock.patch.object(installer, "uuid") as fixture_uuid:
+            fixture_uuid.uuid4.return_value = backup_id
+            self.upgrade()
         item = PluginBackup.objects.get()
         self.assertRegex(item.archive, r"^backup-[0-9a-f]{32}\.zip$")
-        parent = self.backups / item.slug
+        self.assertEqual(item.slug, "demo_pkg")
+        self.assertEqual(item.archive, "backup-11111111222243338444555555555555.zip")
+        parent = self.backups / "demo_pkg"
         parent.mkdir(mode=0o700)
-        original = self.backups / item.archive
-        item.archive = f"{item.slug}/previous.zip"
-        original.rename(self.backups / item.archive)
+        original = self.backups / "backup-11111111222243338444555555555555.zip"
+        legacy_archive = parent / "previous.zip"
+        original.rename(legacy_archive)
+        item.archive = "demo_pkg/previous.zip"
         item.save(update_fields=["archive"])
         with mock.patch.object(os.path, "samestat", return_value=False), self.assertRaises(InstallError):
             installer._archive_bytes(item)
@@ -425,10 +432,12 @@ class UpgradeRollbackTests(InstallerCase):
                 installer._archive_bytes(item)
         finally:
             parent.chmod(0o700)
+        restored_bytes = installer._archive_bytes(item)
+        self.assertEqual(hashlib.sha256(restored_bytes).hexdigest(), item.archive_sha256)
         installer.rollback(item.pk, self.admin)
         self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)
         installer._remove_backup(item)
-        self.assertFalse((parent / "previous.zip").exists())
+        self.assertFalse(legacy_archive.exists())
 
     def test_restore_refuses_archive_writable_by_other_accounts(self):
         if not hasattr(os, "geteuid"):
