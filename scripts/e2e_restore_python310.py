@@ -2,6 +2,8 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -92,19 +94,61 @@ def main():
             assert (media / "sample").read_text() == marker
             assert (media / "extra").exists() == extra
 
+        def policy(path):
+            info = path.stat()
+            return (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                    os.getxattr(path, "system.posix_acl_access"),
+                    os.getxattr(path, "system.posix_acl_default"))
+
+        def recoveries():
+            return set(root.glob(".media.restore-*"))
+
+        def restore_and_check_recovery(*options):
+            before = recoveries()
+            run(restore, *options, str(dump), str(archive), env=env)
+            after = recoveries()
+            assert before <= after, "Restore removed an earlier recovery directory"
+            created = after - before
+            assert len(created) == 1, created
+            recovery, = created
+            previous = recovery / "previous"
+            assert (previous / "extra").read_text() == "extra"
+            assert (previous / "sample").read_text() == "after"
+            assert not (recovery / "next").exists(), "A successful restore must publish next"
+            assert policy(previous) == expected_policy
+            assert policy(media) == expected_policy
+
+        # Give both modes the same real setgid and named ACL fixture.
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+            (1, 7, 0xFFFFFFFF), (2, 5, os.getuid()), (4, 5, 0xFFFFFFFF),
+            (16, 5, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)))
+        os.setxattr(media, "system.posix_acl_access", acl)
+        os.setxattr(media, "system.posix_acl_default", acl)
+        media.chmod(0o2750)
+        expected_policy = policy(media)
+        assert expected_policy[2:] == (0o2750, acl, acl)
+
+        old_recoveries = []
+        for label in ("old-a", "old-b"):
+            previous = root / f".media.restore-{label}" / "previous"
+            previous.mkdir(parents=True)
+            marker = previous / "extra"
+            marker.write_text(label)
+            old_recoveries.append((marker, label))
+
         mutate()
         verify_interrupted_lock(restore, dump, archive, env)
         run(restore, "--exact", "--dry-run", str(dump), str(archive), env=env)
         assert_state("after", True)
-        run(restore, str(dump), str(archive), env=env)
+        restore_and_check_recovery()
         assert_state("before", True)
         mutate()
-        run(restore, "--exact", str(dump), str(archive), env=env)
+        restore_and_check_recovery("--exact")
         assert_state("before", False)
-        previous, = root.glob(".media.restore-*/previous")
-        assert (previous / "extra").read_text() == "extra"
+        for marker, label in old_recoveries:
+            assert marker.read_text() == label
 
-    print("PASS: dry-run, overlay, exact, PostgreSQL/media integrity, inherited lock and previous tree.")
+    print("PASS: dry-run, overlay, exact, PostgreSQL/media integrity, ACL, setgid, inherited lock and operation-specific previous trees.")
 
 
 if __name__ == "__main__":
