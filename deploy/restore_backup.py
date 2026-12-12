@@ -102,6 +102,11 @@ def validate_tree(root, *, exact):
                     or (exact and protected_name(entry.relative_to(root)))):
                 raise ValueError(f"Unsafe entry in the destination: {entry}")
 
+            # A trusted destination must not confer file privilege on
+            # replacement bytes. Directory setgid remains supported.
+            if stat.S_ISREG(mode) and (mode & (stat.S_ISUID | stat.S_ISGID)
+                                        or "security.capability" in os.listxattr(entry, follow_symlinks=False)):
+                raise ValueError(f"Privileged file in the destination: {entry}")
 
 def archive_members(tar, target):
     seen = set()
@@ -119,20 +124,133 @@ def archive_members(tar, target):
 
 
 def stage_archive(archive, target, staged):
-    directories = []
     with tarfile.open(archive, "r:gz") as tar:
         for member, path in archive_members(tar, target):
             output = staged.joinpath(*path.parts[1:])
             if member.isdir():
                 output.mkdir(parents=True, exist_ok=True)
-                directories.append((output, member.mode))
             else:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 with tar.extractfile(member) as source, output.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
-                output.chmod(member.mode & 0o777)
-    for directory, mode in reversed(directories):
-        directory.chmod((mode & 0o777) | 0o700)
+
+
+ACL_ACCESS = "system.posix_acl_access"
+ACL_DEFAULT = "system.posix_acl_default"
+
+
+@contextmanager
+def open_entry(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError(f"Unsafe restore entry: {path}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_acl(fd, name):
+    try:
+        return os.getxattr(fd, name)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        return None
+
+
+def write_acl(fd, name, value):
+    if read_acl(fd, name) == value:
+        return
+    if value is None:
+        os.removexattr(fd, name)
+    else:
+        os.setxattr(fd, name, value)
+
+
+def metadata(fd):
+    entry = os.fstat(fd)
+    return (entry.st_uid, entry.st_gid, stat.S_IMODE(entry.st_mode),
+            read_acl(fd, ACL_ACCESS), read_acl(fd, ACL_DEFAULT))
+
+
+def snapshot_policy(target):
+    # The pre-created destination is the trusted source of permissions.
+    # An absent root has no trustworthy owner or access policy to infer.
+    policy = {}
+
+    def visit(fd, relative):
+        entry = os.fstat(fd)
+        policy[relative] = metadata(fd)
+        if stat.S_ISDIR(entry.st_mode):
+            # Unlike a glob or default os.walk, unreadable directories raise
+            # here, so policy for existing entries cannot silently disappear.
+            with os.scandir(fd) as children:
+                for child in children:
+                    with open_entry(child.name, dir_fd=fd) as child_fd:
+                        visit(child_fd, relative / child.name)
+
+    with open_entry(target) as fd:
+        root = os.fstat(fd)
+        if not stat.S_ISDIR(root.st_mode):
+            raise ValueError(f"Invalid restore root: {target}")
+        visit(fd, Path("."))
+    return root, policy
+
+
+def apply_policy(tree, saved):
+    expected = {}
+
+    def visit(path):
+        relative = path.relative_to(tree)
+        with open_entry(path) as fd:
+            info = os.fstat(fd)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            old = saved.get(relative)
+            if old is not None:
+                uid, gid, mode, access, default = old
+            else:
+                uid, gid, parent_mode, _, default = expected[relative.parent]
+                # New entries inherit the trusted parent policy, never archive
+                # ownership, special bits, executable-file modes, or ACLs.
+                mode = parent_mode & (0o2777 if is_dir else 0o666)
+                access = default
+                if not is_dir:
+                    default = None
+            if (info.st_uid, info.st_gid) != (uid, gid):
+                os.fchown(fd, uid, gid)
+            write_acl(fd, ACL_ACCESS, access)
+            if old is None and access is not None:
+                # The default ACL's mask is an upper bound. chmod must not
+                # expand it to the live parent's access mask.
+                mode &= stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_ISGID
+            if is_dir:
+                write_acl(fd, ACL_DEFAULT, default)
+            os.fchmod(fd, mode)
+            actual = metadata(fd)
+            if (actual[:3] != (uid, gid, mode) or actual[4] != default
+                    or (old is not None and actual != old)
+                    or (old is None and access is not None and actual[3] is None)):
+                raise ValueError(f"Could not apply restore permissions: {path}")
+            expected[relative] = actual
+        if is_dir:
+            for child in path.iterdir():
+                visit(child)
+
+    visit(tree)
+    return expected
+
+
+def verify_policy(target, expected):
+    _, current = snapshot_policy(target)
+    if current != expected:
+        raise ValueError(f"Restored ownership or permissions do not match: {target}")
+
+
+def tree_allocation(path, block):
+    return sum(allocation(block, entry.stat().st_size) if entry.is_file() else block
+               for entry in path.rglob("*")) + block
 
 
 def filesystem(path):
@@ -210,31 +328,34 @@ def restore_locked(args, lock_fd):
             kind = archive.name.removeprefix(dump.stem + ".").removesuffix(".tar.gz")
             env_name, default = ROOTS[kind]
             target = managed_target(os.environ["RAVIX_RESTORE_" + env_name], default, protected, args.exact)
-            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, _, _ in plans):
+            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, *_ in plans):
                 raise ValueError(f"Overlapping managed roots: {target}")
             validate_tree(target, exact=args.exact)
             staged = scratch / str(index)
             source = scratch / archive.name
             scratch_bytes = archive_allocation(source, target, scratch_block)
             requirements.append((scratch, scratch_device, scratch_free, scratch_bytes))
-            if args.exact:
-                # The existing live tree is already reflected in free space.
-                # Moving it to previous does not require another data copy.
-                device, block, free = filesystem(target.parent)
-                replacement_bytes = (scratch_bytes if block == scratch_block
-                                     else archive_allocation(source, target, block))
-                requirements.append((target.parent, device, free, replacement_bytes))
-            plans.append((target, staged, source))
+            if not target.is_dir():
+                raise ValueError(f"Restore requires a pre-created destination with trusted ownership and ACL: {target}")
+            identity, policy = snapshot_policy(target)
+            device, block, free = filesystem(target.parent)
+            replacement_bytes = (scratch_bytes if block == scratch_block
+                                 else archive_allocation(source, target, block))
+            # Overlay preserves untouched entries in the replacement, so its
+            # estimate includes a second tree. The existing tree becomes previous.
+            if not args.exact:
+                replacement_bytes += tree_allocation(target, block)
+            requirements.append((target.parent, device, free, replacement_bytes))
+            plans.append((target, staged, source, identity, policy))
 
         check_capacity(requirements)
-        for target, staged, source in plans:
+        for target, staged, source, _, _ in plans:
             staged.mkdir()
             stage_archive(source, target, staged)
-            if not args.exact and target.exists():
-                for entry in staged.rglob("*"):
-                    existing = target / entry.relative_to(staged)
-                    if existing.exists() and existing.is_dir() != entry.is_dir():
-                        raise ValueError(f"Archive conflicts with destination type: {existing}")
+            for entry in staged.rglob("*"):
+                existing = target / entry.relative_to(staged)
+                if existing.exists() and existing.is_dir() != entry.is_dir():
+                    raise ValueError(f"Archive conflicts with destination type: {existing}")
             print(f"{'Replace' if args.exact else 'Overlay'} {target}", flush=True)
         subprocess.run(["pg_restore", "--list", str(verified_dump)], stdout=subprocess.DEVNULL, check=True)
         if args.dry_run:
@@ -246,26 +367,40 @@ def restore_locked(args, lock_fd):
             raise ValueError("Restore cancelled.")
 
         replacements = []
-        if args.exact:
-            for target, staged, _ in plans:
-                recovery = Path(mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
-                replacement = recovery / "next"
-                shutil.copytree(staged, replacement)
-                replacement.chmod(stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o755)
-                replacements.append((target, recovery))
-                print(f"Recovery directory for {target}: {recovery}", flush=True)
+        for target, staged, _, identity, policy in plans:
+            recovery = Path(mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+            replacement = recovery / "next"
+            print(f"Recovery directory for {target}: {recovery}", flush=True)
+            if not args.exact:
+                shutil.copytree(target, replacement, symlinks=True)
+                validate_tree(replacement, exact=False)
+            shutil.copytree(staged, replacement, symlinks=True, dirs_exist_ok=not args.exact)
+            expected = apply_policy(replacement, policy)
+            verify_policy(replacement, expected)
+            replacements.append((target, recovery, identity, expected))
+
+        for target, _, identity, _ in replacements:
+            if not os.path.samestat(identity, target.lstat()):
+                raise ValueError(f"Restore destination changed during preparation: {target}")
 
         subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--exit-on-error",
                         "--single-transaction", "--dbname", os.environ["PGDATABASE"], str(verified_dump)],
                        check=True, pass_fds=(lock_fd,))
-        if args.exact:
-            for target, recovery in replacements:
-                if target.exists():
-                    target.rename(recovery / "previous")
-                (recovery / "next").rename(target)
-        else:
-            for target, staged, _ in plans:
-                shutil.copytree(staged, target, dirs_exist_ok=True)
+        for target, recovery, identity, expected in replacements:
+            if not os.path.samestat(identity, target.lstat()):
+                raise ValueError(f"Restore destination changed before publication: {target}")
+            replacement = recovery / "next"
+            prepared = replacement.lstat()
+            target.rename(recovery / "previous")
+            replacement.rename(target)
+            try:
+                if not os.path.samestat(prepared, target.lstat()):
+                    raise ValueError(f"Unexpected restored directory: {target}")
+                verify_policy(target, expected)
+            except (OSError, ValueError):
+                if os.path.samestat(prepared, target.lstat()):
+                    target.rename(replacement)
+                raise
         print("Restore complete. Verify database and files before restarting services.")
 
 

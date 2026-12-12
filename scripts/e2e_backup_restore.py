@@ -105,6 +105,15 @@ print(p.digital_file.path)
         sh(["psql", "-qc", f"DROP DATABASE {name}"], admin_env)
         sh(["psql", "-qc", f"CREATE DATABASE {name}"], admin_env)
         shutil.rmtree(media); shutil.rmtree(priv)
+        # An empty restore destination still needs a pre-provisioned policy.
+        media.mkdir(mode=0o750)
+        media.chmod(0o2750)
+        priv.mkdir(mode=0o700)
+        def identity(path):
+            info = path.stat()
+            return info.st_uid, info.st_gid, info.st_mode & 0o7777
+
+        policy = {path: identity(path) for path in (media, priv)}
         gone = sh([PY, "manage.py", "shell", "-c", "from apps.accounts.models import User; print(User.objects.count())"], env, ok=False)
         check(gone.returncode != 0, "دیتابیس خالی است (جدولی وجود ندارد)")
 
@@ -115,7 +124,16 @@ print(p.digital_file.path)
             f.write(b"tamper")
         rr = sh(["bash", "deploy/restore.sh", str(bad / dump.name)], env, ok=False)
         check(rr.returncode == 2 and "هش" in rr.stderr, "پشتیبان دست‌کاری‌شده با کنترل هش رد شد (قبل از لمس دیتابیس)")
+        sh(["bash", "deploy/restore.sh", "--exact", str(dump), *tars], env)
+        check(all(identity(path) == expected for path, expected in policy.items()),
+              "exact: UID/GID و mode ریشه‌ها حفظ شد")
+        sentinel = media / "overlay-only"
+        sentinel.write_bytes(b"synthetic overlay fixture")
         sh(["bash", "deploy/restore.sh", str(dump), *tars], env)
+        check(sentinel.read_bytes() == b"synthetic overlay fixture"
+              and all(identity(path) == expected for path, expected in policy.items()),
+              "overlay: دادهٔ اضافی و سیاست مجوز ریشه‌ها حفظ شد")
+        sentinel.unlink()
         sh([PY, "manage.py", "migrate", "--noinput", "-v0"], env)
 
         print("۶) راستی‌آزمایی بازیابی")

@@ -4,6 +4,8 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -45,11 +47,13 @@ class RestoreBackupTests(TestCase):
             root = tarfile.TarInfo("media")
             root.type = tarfile.DIRTYPE
             root.mode = 0o755
+            root.uid = root.gid = 123456
             tar.addfile(root)
             for name in ("changed", "deleted"):
                 payload = b"from backup"
                 member = tarfile.TarInfo(f"media/{name}")
                 member.size = len(payload)
+                member.uid = member.gid = 123456
                 tar.addfile(member, io.BytesIO(payload))
             if extra is not None:
                 tar.addfile(extra)
@@ -61,6 +65,106 @@ class RestoreBackupTests(TestCase):
 
     def run_restore(self, *options):
         return restore_backup.main([*options, str(self.dump), str(self.archive)])
+
+    def test_live_policy_for_all_roots_in_exact_and_overlay(self):
+        for kind, (setting, name) in restore_backup.ROOTS.items():
+            for options in (("--exact",), ()):
+                with self.subTest(kind=kind, options=options):
+                    base = self.root / (kind + ("-exact" if options else "-overlay"))
+                    base.mkdir()
+                    target = base / name
+                    target.mkdir()
+                    (target / "kept").write_bytes(b"live")
+                    (target / "changed").touch()
+                    (target / "changed").chmod(0o640)
+                    target.chmod(0o2750)
+                    info = target.stat()
+                    archive = self.dump.with_suffix(f".{kind}.tar.gz")
+                    with tarfile.open(archive, "w:gz") as tar:
+                        root = tarfile.TarInfo(name)
+                        root.type = tarfile.DIRTYPE
+                        root.uid = root.gid = 123456
+                        tar.addfile(root)
+                        for filename in ("changed", "new"):
+                            member = tarfile.TarInfo(f"{name}/{filename}")
+                            member.uid = member.gid = 123456
+                            member.mode = 0o7777
+                            member.size = 3
+                            tar.addfile(member, io.BytesIO(b"new"))
+                    files = (self.dump, archive)
+                    self.dump.with_suffix(".sha256").write_text("".join(
+                        f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in files))
+                    with patch.dict(os.environ, {"RAVIX_RESTORE_" + setting: str(target)}):
+                        self.assertEqual(restore_backup.main([*options, *map(str, files)]), 0)
+                    after = target.stat()
+                    self.assertEqual((after.st_uid, after.st_gid), (info.st_uid, info.st_gid))
+                    self.assertEqual(stat.S_IMODE(after.st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE((target / "changed").stat().st_mode), 0o640)
+                    self.assertEqual(stat.S_IMODE((target / "new").stat().st_mode), 0o640)
+                    self.assertEqual((target / "kept").exists(), not options)
+
+    def test_named_acl_and_default_mask(self):
+        # Linux POSIX ACL xattr format. The named entry is deliberately not
+        # granted write through the parent's default mask.
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, uid) for tag, perm, uid in (
+            (1, 7, 0xFFFFFFFF), (2, 7, os.getuid()), (4, 5, 0xFFFFFFFF),
+            (16, 5, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)))
+        os.setxattr(self.media, restore_backup.ACL_ACCESS, acl)
+        os.setxattr(self.media, restore_backup.ACL_DEFAULT, acl)
+        self.assertEqual(self.run_restore("--exact"), 0)
+        self.assertEqual(os.getxattr(self.media, restore_backup.ACL_ACCESS), acl)
+        self.assertEqual(os.getxattr(self.media, restore_backup.ACL_DEFAULT), acl)
+        child = os.getxattr(self.media / "deleted", restore_backup.ACL_ACCESS)
+        self.assertEqual(struct.unpack_from("<HHI", child, 28)[:2], (16, 4))
+
+    def test_failed_identity_verification_retains_previous_and_next(self):
+        original = restore_backup.verify_policy
+
+        def verify(path, expected):
+            if path == self.media:
+                raise ValueError("synthetic metadata verification failure")
+            original(path, expected)
+
+        for options in (("--exact",), ()):
+            if not self.media.exists():
+                previous, = self.root.glob(".media.restore-*/previous")
+                previous.rename(self.media)
+            with patch.object(restore_backup, "verify_policy", side_effect=verify):
+                self.assertEqual(self.run_restore(*options), 2)
+            previous, = self.root.glob(".media.restore-*/previous")
+            self.assertEqual((previous / "changed").read_bytes(), b"after backup")
+            self.assertEqual((previous.parent / "next" / "changed").read_bytes(), b"from backup")
+
+    def test_permission_application_failure_precedes_database_restore(self):
+        for method in ("fchown", "setxattr"):
+            with self.subTest(method=method):
+                self.pg.reset_mock()
+                original = restore_backup.snapshot_policy
+
+                def snapshot(path):
+                    identity, policy = original(path)
+                    uid, gid, mode, access, default = policy[Path(".")]
+                    if path == self.media:
+                        if method == "fchown":
+                            uid += 1
+                        else:
+                            access = b"synthetic ACL"
+                        policy[Path(".")] = uid, gid, mode, access, default
+                    return identity, policy
+
+                with (patch.object(restore_backup, "snapshot_policy", side_effect=snapshot),
+                      patch.object(os, method, side_effect=PermissionError("synthetic permission failure"))):
+                    self.assertEqual(self.run_restore("--exact"), 2)
+                self.assertEqual(self.pg.call_count, 1)
+                self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def test_destination_file_cannot_confer_setid_on_replacement(self):
+        (self.media / "changed").chmod(0o4750)
+        for options in (("--exact",), ()):
+            with self.subTest(options=options):
+                self.assertEqual(self.run_restore(*options), 2)
+        self.pg.assert_not_called()
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
 
     def test_exact_restores_changes_and_keeps_previous_tree(self):
         self.assertEqual(self.run_restore("--exact"), 0)
@@ -183,7 +287,7 @@ class RestoreBackupTests(TestCase):
         with patch("deploy.restore_backup.filesystem", return_value=(1, 4096, 30000)):
             self.assertEqual(self.run_restore("--exact", "--dry-run"), 2)
             self.pg.assert_not_called()
-            self.assertEqual(self.run_restore("--dry-run"), 0)
+            self.assertEqual(self.run_restore("--dry-run"), 2)
 
     def test_replacement_enospc_preserves_live_tree_before_database(self):
         with patch("deploy.restore_backup.shutil.copytree", side_effect=OSError(28, "No space left")):
