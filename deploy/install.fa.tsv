@@ -17,11 +17,6 @@ Input is not interactive; run with --yes or from a terminal.	ورودی تعام
 %s ← (would be set)	%s ← (تنظیم می‌شد)
 Checking prerequisites	بررسی پیش‌نیازها
 Run as root: sudo ./install.sh	با دسترسی root اجرا کنید: sudo ./install.sh
-unknown	نامعلوم
-The system %s is not supported; continuing because of RAVIX_SKIP_OS_CHECK=1	سیستم %s پشتیبانی‌نشده است؛ به‌دلیل RAVIX_SKIP_OS_CHECK=1 ادامه می‌دهیم
-Only Ubuntu 22.04, 24.04 and 26.04 are supported (this system: %s).	فقط Ubuntu 22.04، 24.04 و 26.04 پشتیبانی می‌شود (این سیستم: %s).
-Ubuntu 26.04 is new: it brings PostgreSQL 18, Python 3.13 and systemd 259. The code is tested on it in CI, but this installer has not yet been run on a real 26.04 server; read the output of every step.	Ubuntu 26.04 تازه است: PostgreSQL 18، پایتون 3.13 و systemd 259 دارد. کد در CI روی آن آزموده می‌شود، اما این نصب‌کننده هنوز روی سرور واقعی 26.04 اجرا نشده؛ خروجی هر مرحله را بخوانید.
-Operating system: %s	سیستم‌عامل: %s
 The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source.	کد Ravix در %s پیدا نشد (manage.py / requirements.lock). --source را بدهید.
 Code: %s	کد: %s
 systemd is active	systemd فعال است
@@ -154,3 +149,9 @@ The previous code was put back (the rejected code is in %s)	کد قبلی برگ
 Putting the previous code back failed; restore it from %s	برگرداندن کد قبلی انجام نشد؛ آن را از %s بازیابی کن
 The new code cannot run in the new virtualenv. The previous code was put back and the old virtualenv was left in place; the site was not touched.	کد جدید در محیط تازه اجرا نمی‌شود. کد قبلی برگردانده شد و محیط قدیمی سر جایش ماند؛ به سایت دست نخورد.
 Line %s of %s (%s): the value has spaces or characters such as < > & ; without quotes. Ravix reads it correctly, but a shell that runs “source” on the file stops with a syntax error. Put the value in double quotes: %s=\"…\"	خط %s از %s (%s): مقدار فاصله یا نویسه‌هایی مثل < > & ; دارد و گیومه ندارد. Ravix آن را درست می‌خواند، اما شلی که فایل را با «source» اجرا کند با خطای نحو می‌ایستد. مقدار را در گیومهٔ دوتایی بگذار: %s=\"…\"
+  --check-only     report VPS eligibility without changing anything	  --check-only     بررسی آمادگی VPS بدون اعمال هیچ تغییری
+The read-only VPS preflight requires the distribution's /usr/bin/python3.	پیش‌بررسیِ فقط‌خواندنی VPS به فایل /usr/bin/python3 توزیع نیاز دارد.
+VPS preflight failed before installation.	پیش‌بررسی VPS پیش از شروع نصب ناموفق بود.
+VPS test profile: %s	پروفایل آزمایشی VPS: %s
+A Python 3.11–3.13 interpreter with matching venv and ensurepip is required.	مفسر Python نسخهٔ ۳٫۱۱ تا ۳٫۱۳ همراه با venv و ensurepip سازگار لازم است.
+The selected Python cannot seed virtualenvs. Install the matching venv package.	نسخهٔ انتخاب‌شدهٔ Python نمی‌تواند محیط مجازی را راه‌اندازی کند. بستهٔ venv سازگار با همان نسخه را نصب کنید.

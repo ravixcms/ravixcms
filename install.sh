@@ -252,7 +252,11 @@ forget_install_token() {  # removes RAVIX_INSTALL_TOKEN from ravix.env (the inst
 
 # ----------------------------------------------------------------- 0. preliminary checks
 step "Checking prerequisites"
-[ -f "$SRC/manage.py" ] && [ -f "$SRC/requirements.lock" ] || die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"
+if [ -f "$SRC/manage.py" ] && [ -f "$SRC/requirements.lock" ]; then
+  :
+else
+  die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"
+fi
 [ -x /usr/bin/python3 ] || die "The read-only VPS preflight requires the distribution's /usr/bin/python3."
 VPS_PROFILE="$(/usr/bin/python3 -I -B "$HERE/deploy/vps_preflight.py" --application "$BASE" --backup "$BACKUP_DIR")" || die "VPS preflight failed before installation."
 ok "VPS test profile: %s" "$VPS_PROFILE"
