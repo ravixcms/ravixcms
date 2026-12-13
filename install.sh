@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs Ravix on Ubuntu 22.04 / 24.04 / 26.04: Python, PostgreSQL, a system user, Gunicorn + systemd, Nginx and Let's Encrypt (certbot).
+# Installs Ravix on qualified Ubuntu and Debian VPS candidates: Python, PostgreSQL, a system user, Gunicorn + systemd, Nginx and Let's Encrypt (certbot).
 #
 #   sudo ./install.sh                                   # interactive; asks before every change
 #   sudo ./install.sh --domain example.com --email me@example.com --yes   # non-interactive
@@ -34,6 +34,7 @@ LE_EMAIL=""
 WWW=1
 ASSUME_YES=0
 DRY_RUN=0
+CHECK_ONLY=0
 SSL=1
 NGINX=1
 SYSTEMD=auto
@@ -74,6 +75,7 @@ usage() {
   t "  --serve-updates DIR  publisher's site only: nginx serves the signed update files in DIR at /updates/v1/"; echo
   t "  --lang CODE      language of these messages (same as RAVIX_CLI_LANG; 'fa' ships with Ravix)"; echo
   t "  -y, --yes        answer “yes” to every question (non-interactive)"; echo
+  t "  --check-only     report VPS eligibility without changing anything"; echo
   t "  -n, --dry-run    change nothing; only print"; echo
   t "  -h, --help"; echo
 }
@@ -92,6 +94,7 @@ while [ $# -gt 0 ]; do
     --serve-updates) UPDATES_DIR="${2:?}"; UPDATES_DIR="${UPDATES_DIR%/}"; shift 2;;
     --lang) shift 2;;
     -y|--yes) ASSUME_YES=1; shift;;
+    --check-only) CHECK_ONLY=1; shift;;
     -n|--dry-run) DRY_RUN=1; shift;;
     -h|--help) usage; exit 0;;
     *) t "Unknown option: %s" "$1" >&2; echo >&2; usage >&2; exit 2;;
@@ -249,17 +252,14 @@ forget_install_token() {  # removes RAVIX_INSTALL_TOKEN from ravix.env (the inst
 
 # ----------------------------------------------------------------- 0. preliminary checks
 step "Checking prerequisites"
+[ -f "$SRC/manage.py" ] && [ -f "$SRC/requirements.lock" ] || die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"
+[ -x /usr/bin/python3 ] || die "The read-only VPS preflight requires the distribution's /usr/bin/python3."
+VPS_PROFILE="$(/usr/bin/python3 -I -B "$HERE/deploy/vps_preflight.py" --application "$BASE" --backup "$BACKUP_DIR")" || die "VPS preflight failed before installation."
+ok "VPS test profile: %s" "$VPS_PROFILE"
+[ "$CHECK_ONLY" = 0 ] || exit 0
 [ "$(id -u)" = 0 ] || die "Run as root: sudo ./install.sh"
 if [ "$DRY_RUN" = 0 ]; then mkdir -p "$(dirname "$LOG_FILE")"; exec > >(tee -a "$LOG_FILE") 2>&1; fi
-. /etc/os-release 2>/dev/null || true
-UNKNOWN_OS="$(t "unknown")"
-if [ "${ID:-}" != "ubuntu" ] || { [ "${VERSION_ID:-}" != "22.04" ] && [ "${VERSION_ID:-}" != "24.04" ] && [ "${VERSION_ID:-}" != "26.04" ]; }; then
-  if [ "${RAVIX_SKIP_OS_CHECK:-0}" = 1 ]; then warn "The system %s is not supported; continuing because of RAVIX_SKIP_OS_CHECK=1" "${PRETTY_NAME:-$UNKNOWN_OS}"
-  else die "Only Ubuntu 22.04, 24.04 and 26.04 are supported (this system: %s)." "${PRETTY_NAME:-$UNKNOWN_OS}"; fi
-fi
-[ "${VERSION_ID:-}" = "26.04" ] && warn "Ubuntu 26.04 is new: it brings PostgreSQL 18, Python 3.13 and systemd 259. The code is tested on it in CI, but this installer has not yet been run on a real 26.04 server; read the output of every step."
-ok "Operating system: %s" "${PRETTY_NAME:-?}"
-if [ ! -f "$SRC/manage.py" ] || [ ! -f "$SRC/requirements.lock" ]; then die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"; fi
+. /etc/os-release
 ok "Code: %s" "$SRC"
 if have_systemd; then ok "systemd is active"; else warn "systemd is not running; no service/timer is created (normal in a container)"; SYSTEMD=no; fi
 
@@ -306,17 +306,24 @@ fi
 # Python >= 3.11 (Ubuntu 22.04 only has 3.10 => python3.12 from deadsnakes, with your confirmation)
 PYBIN=""
 for c in python3.13 python3.12 python3.11 python3; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then PYBIN="$(command -v "$c")"; break; fi
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 13) else 1)' 2>/dev/null \
+     && "$c" -I -B -m ensurepip --version >/dev/null 2>&1; then PYBIN="$(command -v "$c")"; break; fi
 done
 if [ -z "$PYBIN" ]; then
-  warn "Python 3.11 or newer was not found (Ubuntu %s has an older version)." "${VERSION_ID:-?}"
-  confirm "Add the deadsnakes repository and install python3.12?" || die "Python >= 3.11 is required."
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends software-properties-common
-  run add-apt-repository -y ppa:deadsnakes/ppa
-  run apt-get update -y
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3.12 python3.12-venv
-  PYBIN=/usr/bin/python3.12
+  if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 22.04 ]; then
+    [ "$DRY_RUN" = 1 ] || die "A Python 3.11–3.13 interpreter with matching venv and ensurepip is required."
+    PYBIN=/usr/bin/python3
+  else
+    warn "Python 3.11 or newer was not found (Ubuntu %s has an older version)." "${VERSION_ID:-?}"
+    confirm "Add the deadsnakes repository and install python3.12?" || die "Python >= 3.11 is required."
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends software-properties-common
+    run add-apt-repository -y ppa:deadsnakes/ppa
+    run apt-get update -y
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3.12 python3.12-venv
+    PYBIN=/usr/bin/python3.12
+  fi
 fi
+[ "$DRY_RUN" = 1 ] || "$PYBIN" -I -B -m ensurepip --version >/dev/null || die "The selected Python cannot seed virtualenvs. Install the matching venv package."
 ok "Python: %s (%s)" "$PYBIN" "$("$PYBIN" -V 2>&1 || echo '?')"
 
 # ----------------------------------------------------------------- 2. user and folders
@@ -498,12 +505,18 @@ if [ -r "$ENV_FILE" ]; then
     warn "Line %s of %s (%s): the value has spaces or characters such as < > & ; without quotes. Ravix reads it correctly, but a shell that runs “source” on the file stops with a syntax error. Put the value in double quotes: %s=\"…\"" "$UQ_LINE" "$ENV_FILE" "$UQ_KEY" "$UQ_KEY"
   done < <(env_unquoted "$ENV_FILE")
 fi
+FRESH_SETTINGS=0
 if [ ! -f "$ENV_FILE" ]; then
+  FRESH_SETTINGS=1
   confirm "Create %s (mode 640, random secrets)?" "$ENV_FILE" || die "The settings file is required."
   [ "$DRY_RUN" = 1 ] || { install -m 640 -o root -g "$APP_USER" /dev/null "$ENV_FILE"; printf '# created by install.sh — never put secrets in the code repository\n' >> "$ENV_FILE"; }
 fi
 ALLOWED="$DOMAIN"; ORIGINS="https://$DOMAIN"
 if [ "$WWW" = 1 ] && [ "$NGINX" = 1 ] && [[ "$DOMAIN" == *.* ]]; then ALLOWED="$DOMAIN,www.$DOMAIN"; ORIGINS="https://$DOMAIN,https://www.$DOMAIN"; fi
+if [ "$FRESH_SETTINGS" = 1 ]; then
+  env_set RAVIX_VPS_PROFILE "$VPS_PROFILE"
+  if [ "$VPS_PROFILE" = economy ]; then env_set DB_CONN_MAX_AGE 0; fi
+fi
 env_set DJANGO_SETTINGS_MODULE config.settings.production
 env_set DJANGO_SECRET_KEY "$("$PYBIN" -c 'import secrets; print(secrets.token_urlsafe(64))')"
 env_set DJANGO_ALLOWED_HOSTS "$ALLOWED"

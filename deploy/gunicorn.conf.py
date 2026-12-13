@@ -10,6 +10,7 @@ import os
 WORKER_MB = 250      # a worker (Django + 2 threads + caches) after some hours of traffic
 RESERVED_MB = 700    # operating system + PostgreSQL + nginx on the same server
 MAX_WORKERS = 16
+PROFILE_CAPS = {"economy": 1, "standard": 3, "professional": 7}
 
 
 def _int_env(name: str, default: int | None = None) -> int | None:
@@ -72,7 +73,8 @@ def choose_workers() -> int:
     explicit = _int_env("GUNICORN_WORKERS") or _int_env("WEB_CONCURRENCY")
     if explicit:
         return explicit
-    return default_workers(cpu_count(), memory_mb(), _int_env("RAVIX_WORKER_MB", WORKER_MB), _int_env("RAVIX_RESERVED_MB", RESERVED_MB))
+    estimated = default_workers(cpu_count(), memory_mb(), _int_env("RAVIX_WORKER_MB", WORKER_MB), _int_env("RAVIX_RESERVED_MB", RESERVED_MB))
+    return min(estimated, PROFILE_CAPS.get(os.environ.get("RAVIX_VPS_PROFILE"), MAX_WORKERS))
 
 
 bind = os.environ.get("GUNICORN_BIND", "unix:/run/ravix/gunicorn.sock")
