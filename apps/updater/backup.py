@@ -7,35 +7,70 @@ from django.utils.translation import gettext
 import errno
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tarfile
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.conf import settings
 from django.db import connection
 
+from apps.core.managed_fs import directory, entry_info
 from .errors import UpdateBlocked, UpdateError
 from .logs import sanitize
 from .package import CORE_ENTRIES
 
 
 def backup_dir() -> Path:
-    d = Path(settings.RAVIX_UPDATE_BACKUP_DIR)
-    d.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(d, 0o700)
+    d = Path(settings.RAVIX_UPDATE_BACKUP_DIR).absolute()
+    try:
+        # Provision only the configured leaf; never create missing ancestors.
+        with directory(d.parent, private=False) as parent:
+            try:
+                os.mkdir(d.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+        with directory(d) as fd:
+            os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise UpdateError(gettext("Invalid managed backup or theme path.")) from exc
     return d
 
 
+def managed_child(root: Path, name: str) -> Path:
+    """Accept a single managed name and reject an existing symlink."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+\-]*", name):
+        raise UpdateError(gettext("Invalid managed backup or theme path."))
+    try:
+        with directory(root) as fd:
+            try:
+                info = entry_info(fd, name)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(info.st_mode):
+                    raise UpdateError(gettext("Invalid managed backup or theme path."))
+    except OSError as exc:
+        raise UpdateError(gettext("Invalid managed backup or theme path.")) from exc
+    return root.absolute() / name
+
+
+def _sha256_stream(stream) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    with _open_backup_stream(path, None) as stream:
+        return _sha256_stream(stream)
 
 
 # ------------------------------------------------------------------ دیتابیس
@@ -58,38 +93,69 @@ class SqliteBackend:
         finally:
             src.close()
 
-    def restore(self, src: Path):
-        connection.close()
-        tmp = Path(str(self.path) + ".restore-tmp")
-        shutil.copy2(src, tmp)
-        for ext in ("-wal", "-shm"):
-            Path(str(self.path) + ext).unlink(missing_ok=True)
-        os.replace(tmp, self.path)
+    def restore(self, src: Path, *, expected_sha256=None):
+        target = Path(self.path)
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".restore-", delete=False) as stage:
+                    tmp = Path(stage.name)
+                    shutil.copyfileobj(stream, stage, length=1 << 20)
+                for ext in ("-wal", "-shm"):
+                    Path(str(target) + ext).unlink(missing_ok=True)
+                os.replace(tmp, target)
+                tmp = None
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
 
 
 class PostgresBackend:
-    """pg_dump -Fc / pg_restore --clean. در این محیط آزمایش واقعی نشده (docs/upgrade.md)؛ ابزارها باید روی سرور نصب باشند."""
+    """Use the installed PostgreSQL clients and restore in one database transaction."""
 
     name = "postgres"
 
     def __init__(self):
         s = connection.settings_dict
-        self.args = ["-h", str(s.get("HOST") or "localhost"), "-p", str(s.get("PORT") or 5432), "-U", str(s.get("USER") or ""), "-d", str(s["NAME"])]
+        port = str(s.get("PORT") or 5432)
+        # libpq accepts a comma-separated port per host, with empty entries using its default.
+        if any(part and (not re.fullmatch(r"[0-9]{1,5}", part) or not 1 <= int(part) <= 65535)
+               for part in port.split(",")):
+            raise UpdateError(gettext("Invalid PostgreSQL port."))
+        self.args = [f"--host={s.get('HOST') or 'localhost'}", f"--port={port}",
+                     f"--username={s.get('USER') or ''}", f"--dbname={s['NAME']}"]
         self.env = {**os.environ, "PGPASSWORD": str(s.get("PASSWORD") or "")}
 
-    def _run(self, cmd, what):
-        if shutil.which(cmd[0]) is None:
-            raise UpdateError((gettext("The %(cmd)s tool is not installed on the server; %(what)s was not possible.") % {"cmd": cmd[0], "what": what}))
-        r = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=3600)
+    def _run(self, tool, options, what, *, stdin=None, stdout=None):
+        trusted_path = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+        executable = shutil.which(tool, path=trusted_path)
+        if executable is None:
+            raise UpdateError((gettext("The %(cmd)s tool is not installed on the server; %(what)s was not possible.") % {"cmd": tool, "what": what}))
+        r = subprocess.run([os.path.abspath(executable), *options, *self.args], env=self.env,
+                           stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=3600)
         if r.returncode != 0:
             raise UpdateError((gettext("%(what)s failed: %(sanitize)s") % {"what": what, "sanitize": sanitize(r.stderr, 500)}))
 
     def backup(self, dest: Path):
-        self._run(["pg_dump", "-Fc", "-f", str(dest), *self.args], gettext("Database backup"))
+        dest = self._backup_file(dest)
+        with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            self._run("pg_dump", ["--format=custom"], gettext("Database backup"), stdout=stream)
 
-    def restore(self, src: Path):
-        connection.close()
-        self._run(["pg_restore", "--clean", "--if-exists", "--no-owner", *self.args, str(src)], gettext("Database restore"))
+    def restore(self, src: Path, *, expected_sha256=None):
+        src = self._backup_file(src)
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
+            self._run("pg_restore", ["--clean", "--if-exists", "--no-owner",
+                                     "--exit-on-error", "--single-transaction"], gettext("Database restore"), stdin=stream)
+
+    @staticmethod
+    def _backup_file(path: Path) -> Path:
+        base = backup_dir().resolve()
+        directory = managed_child(base, path.parent.name)
+        if directory != path.parent.absolute() or path.name != "db.dump":
+            raise UpdateError(gettext("Invalid PostgreSQL backup path."))
+        return managed_child(directory, path.name)
 
 
 class MysqlBackend:
@@ -132,29 +198,28 @@ class MysqlBackend:
         with gzip.open(dest, "wt", encoding="utf-8") as fh:
             fh.write(buf.getvalue())
 
-    def restore(self, src: Path):
-        connection.close()
-        with open(src, "rb") as fh:
-            magic = fh.read(2)
-        if magic == b"\x1f\x8b":
-            import gzip
-            import tempfile
+    def restore(self, src: Path, *, expected_sha256=None):
+        with _open_backup_stream(src, expected_sha256) as stream:
+            connection.close()
+            magic = stream.read(2)
+            stream.seek(0)
+            if magic == b"\x1f\x8b":
+                import gzip
 
-            from django.core.management import call_command
+                from django.core.management import call_command
 
-            call_command("flush", interactive=False, verbosity=0)
-            with gzip.open(src, "rb") as zin, tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-                shutil.copyfileobj(zin, tmp)
-            try:
-                call_command("loaddata", tmp.name, verbosity=0)
-            finally:
-                os.unlink(tmp.name)
-            return
-        tool = self._tool("mysql", "mariadb")
-        if not tool:
-            raise UpdateError(gettext("The mysql client tool is not installed on the server; the restore was not possible."))
-        with open(src, "rb") as fh:
-            r = subprocess.run([tool, *self.args, "--default-character-set=utf8mb4", self.name_db], env=self.env, stdin=fh, capture_output=True, timeout=3600)
+                with tempfile.TemporaryDirectory() as work:
+                    fixture = Path(work) / "backup.json"
+                    with gzip.GzipFile(fileobj=stream, mode="rb") as zin, fixture.open("xb") as out:
+                        shutil.copyfileobj(zin, out, length=1 << 20)
+                    call_command("flush", interactive=False, verbosity=0)
+                    call_command("loaddata", str(fixture), verbosity=0)
+                return
+            tool = self._tool("mysql", "mariadb")
+            if not tool:
+                raise UpdateError(gettext("The mysql client tool is not installed on the server; the restore was not possible."))
+            r = subprocess.run([tool, *self.args, "--default-character-set=utf8mb4", self.name_db], env=self.env,
+                               stdin=stream, capture_output=True, timeout=3600)
         if r.returncode != 0:
             raise UpdateError((gettext("Database restore failed: %(sanitize)s") % {"sanitize": sanitize(r.stderr.decode("utf-8", "replace"), 500)}))
 
@@ -193,14 +258,49 @@ def make_files_archive(root: Path, dest: Path, extra: tuple = ()):
         os.chmod(dest, 0o600)
 
 
-def extract_archive(archive: Path, dest: Path) -> Path:
+@contextmanager
+def _open_backup_stream(path: Path, expected_sha256):
+    invalid = gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": path.name}
+    try:
+        with directory(path.parent) as parent:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream = os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb")
+    except OSError as exc:
+        raise UpdateError(invalid) from exc
+    with stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or opened.st_uid != os.geteuid() or opened.st_mode & 0o022):
+            raise UpdateError(invalid)
+        if expected_sha256 is None:
+            yield stream
+            return
+        # The source descriptor does not prevent concurrent writes to the
+        # same inode. Only verify and consume the private copy.
+        with tempfile.TemporaryFile(mode="w+b") as snapshot:
+            remaining = opened.st_size
+            while remaining:
+                chunk = stream.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise UpdateError(invalid)
+                snapshot.write(chunk)
+                remaining -= len(chunk)
+            snapshot.flush()
+            snapshot.seek(0)
+            if _sha256_stream(snapshot) != expected_sha256:
+                raise UpdateError(invalid)
+            snapshot.seek(0)
+            yield snapshot
+
+
+def extract_archive(archive: Path, dest: Path, *, expected_sha256=None) -> Path:
     """آرشیو پشتیبان را (پس از بررسی ناامنی) در پوشهٔ موقت ``dest`` باز می‌کند؛ جایگزینی فایل‌های سایت جداگانه و با swap انجام می‌شود."""
     base = dest.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "r:gz") as tar:
+    with _open_backup_stream(archive, expected_sha256) as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
         for m in tar.getmembers():
             tgt = (base / m.name).resolve()
-            if not (tgt == base or base in tgt.parents) or m.issym() or m.islnk() or m.isdev():
+            if not (tgt == base or base in tgt.parents) or not (m.isfile() or m.isdir()):
                 raise UpdateError(gettext("The backup archive is unsafe; the restore was not performed."))
         tar.extractall(dest)  # noqa: S202  # nosec B202
     return base
@@ -214,15 +314,12 @@ def make_dir_archive(src: Path, dest: Path):
         os.chmod(dest, 0o600)
 
 
-def create_dir_backup(label: str, src: Path) -> dict:
-    """پشتیبان فقط-فایل از یک پوشه (برای قالب‌ها که مهاجرت دیتابیس ندارند)."""
+def create_dir_backup(src: Path) -> dict:
+    """Store a theme backup under a server-assigned directory name."""
     base = backup_dir()
-    d = base / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}"
-    n = 1
-    while d.exists():
-        n += 1
-        d = base / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}-{n}"
-    d.mkdir(mode=0o700)
+    with directory(base):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        d = Path(tempfile.mkdtemp(prefix=f"{stamp}-theme-", dir=base))
     arch = d / "files.tar.gz"
     make_dir_archive(src, arch)
     return {"dir": d.name, "files_archive": arch.name, "files_sha256": sha256_file(arch), "backend": "none"}
@@ -263,11 +360,11 @@ def create_backup(label: str, root: Path, db_backend=None, extra: tuple = ()) ->
     ensure_space(root, backend, extra)
     base = backup_dir()
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    d = base / f"{stamp}-{label}"
+    d = managed_child(base, f"{stamp}-{label}")
     n = 1
     while d.exists():
         n += 1
-        d = base / f"{stamp}-{label}-{n}"
+        d = managed_child(base, f"{stamp}-{label}-{n}")
     d.mkdir(mode=0o700)
     db_file = d / ("db.sqlite3" if backend.name == "sqlite" else "db.dump")
     arch = d / "files.tar.gz"
@@ -295,18 +392,21 @@ def create_backup(label: str, root: Path, db_backend=None, extra: tuple = ()) ->
 
 
 def verify_backup(info: dict) -> Path:
-    d = backup_dir() / info["dir"]
-    for key, sha in (("db_file", "db_sha256"), ("files_archive", "files_sha256")):
-        if key not in info:
-            continue
-        f = d / info[key]
-        if not f.is_file() or sha256_file(f) != info[sha]:
+    d = managed_child(backup_dir(), info.get("dir"))
+    fields = [("files_archive", "files_sha256")]
+    if info.get("backend") != "none" or "db_file" in info:
+        fields.append(("db_file", "db_sha256"))
+    for key, sha in fields:
+        f = managed_child(d, info.get(key))
+        with _open_backup_stream(f, None) as stream:
+            actual = _sha256_stream(stream)
+        if actual != info.get(sha):
             raise UpdateError((gettext("The backup is corrupted or incomplete (%(info)s); automatic restore will not be performed.") % {"info": info[key]}))
     return d
 
 
 def prune(keep: int):
     base = backup_dir()
-    dirs = sorted((p for p in base.iterdir() if p.is_dir()), key=lambda p: p.name)
+    dirs = sorted((p for p in base.iterdir() if not p.is_symlink() and p.is_dir()), key=lambda p: p.name)
     for old in dirs[: max(len(dirs) - max(keep, 1), 0)]:
         shutil.rmtree(old, ignore_errors=True)

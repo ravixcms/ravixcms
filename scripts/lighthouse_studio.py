@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import ProxyHandler, build_opener
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = os.environ.get("RAVIX_PYTHON") or sys.executable
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "90"))
+CATEGORIES = ("performance", "accessibility", "best-practices", "seo")
 
 SEED = r'''
 import io
@@ -89,6 +91,56 @@ def chrome():
     return path
 
 
+def wait_for_page(server, url, timeout=30):
+    """Wait for the published Studio page, including its seeded heading."""
+    opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    detail = "no response"
+    while time.monotonic() < deadline:
+        status = server.poll()
+        if status is not None:
+            raise RuntimeError(f"Studio test server exited with status {status}")
+        try:
+            with opener.open(url, timeout=1) as response:
+                if response.status == 200 and response.url == url and b"Build pages visually" in response.read():
+                    print(f"Studio sample page ready: HTTP 200 at {url}", flush=True)
+                    return
+                detail = f"HTTP {response.status} at {response.url}, without the expected page"
+        except OSError as exc:
+            detail = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(f"Studio sample page did not become ready: {detail}")
+
+
+def run_lighthouse(url, tmp, chrome_path):
+    flags = "--headless=new --no-sandbox --disable-gpu"
+    for attempt in (1, 2):
+        out = tmp / f"lh-{attempt}.json"
+        cmd = ["npx", "--yes", "lighthouse@12", url, "--quiet", "--output=json", f"--output-path={out}",
+               "--form-factor=mobile", f"--chrome-flags={flags}", f"--only-categories={','.join(CATEGORIES)}"]
+        print(f"Lighthouse 12 mobile attempt {attempt}/2: {url}", flush=True)
+        result = subprocess.run(cmd, cwd=tmp, env={**os.environ, "CHROME_PATH": chrome_path},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        if result.stdout:
+            print(result.stdout, end="", flush=True)
+        report = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+        error = report.get("runtimeError")
+        if result.returncode == 0 and not error:
+            print(f"Lighthouse report version: {report.get('lighthouseVersion', 'unknown')}", flush=True)
+            return report["categories"]
+        code = (error or {}).get("code")
+        no_navstart = code == "NO_NAVSTART" or (
+            not code and any(
+                line.startswith("Runtime error encountered:") and line.rstrip().endswith("(NO_NAVSTART)")
+                for line in result.stdout.splitlines()
+            )
+        )
+        if attempt == 1 and no_navstart:
+            print("Lighthouse did not record navigation start. Retrying once.", flush=True)
+            continue
+        raise RuntimeError(f"Lighthouse failed on attempt {attempt} (exit {result.returncode}, runtime error {error})")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="ravix-lh-"))
     started = time.time()
@@ -99,29 +151,38 @@ def main():
     try:
         subprocess.run([PY, "manage.py", "migrate", "-v0"], cwd=ROOT, env=env, check=True)
         subprocess.run([PY, "manage.py", "shell", "-v0"], cwd=ROOT, env=env, input=SEED.encode(), check=True)
-        server = subprocess.Popen([PY, "manage.py", "runserver", f"127.0.0.1:{port}", "--noreload"], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(60):
-            try:
-                socket.create_connection(("127.0.0.1", port), 0.5).close()
-                break
-            except OSError:
-                time.sleep(0.5)
-        out = tmp / "lh.json"
-        flags = "--headless=new --no-sandbox --disable-gpu"
-        cmd = ["npx", "--yes", "lighthouse@12", f"http://127.0.0.1:{port}/fa/sample/", "--quiet", "--output=json", f"--output-path={out}",
-               "--form-factor=mobile", f"--chrome-flags={flags}", "--only-categories=performance,accessibility,best-practices,seo"]
-        subprocess.run(cmd, cwd=tmp, env={**os.environ, "CHROME_PATH": chrome()}, check=True)
-        cats = json.loads(out.read_text())["categories"]
-    finally:
+        server_log = tmp / "server.log"
+        with server_log.open("wb") as log:
+            server = subprocess.Popen([PY, "manage.py", "runserver", f"127.0.0.1:{port}", "--noreload"],
+                                      cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+        url = f"http://127.0.0.1:{port}/fa/sample/"
+        wait_for_page(server, url)
+        chrome_path = chrome()
+        for tool in (chrome_path, "node"):
+            version = subprocess.run([tool, "--version"], check=True, capture_output=True, text=True, timeout=15)
+            print(version.stdout.strip(), flush=True)
+        cats = run_lighthouse(url, tmp, chrome_path)
+    except Exception:
         if server:
+            with server_log.open("rb") as log:
+                log.seek(max(0, server_log.stat().st_size - 8192))
+                print("Studio test server log:\n" + log.read().decode(errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        if server and server.poll() is None:
             server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
         for f in (ROOT / "media").rglob("*"):
             if f.is_file() and f.stat().st_mtime >= started - 1:
                 f.unlink()
         shutil.rmtree(tmp, ignore_errors=True)
     low = []
-    for k, v in cats.items():
-        score = round(v["score"] * 100)
+    for k in CATEGORIES:
+        score = round(cats[k]["score"] * 100)
         print(f"  {k:15s} {score}")
         if score < MIN_SCORE:
             low.append(k)

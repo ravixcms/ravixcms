@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import uuid
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ from django.test import override_settings
 from apps.plugins import installer, services, signing, sources
 from apps.plugins.installer import InstallError
 from apps.plugins.integrity import fingerprint
+from apps.plugins.package import PackageError, extract_to
 from apps.plugins.models import PluginBackup, PluginEvent, PluginOperationLock, PluginPackage, PluginRecord, TrustedKey
 from apps.plugins.services import PluginError
 
@@ -71,6 +74,15 @@ class PackageValidationTests(InstallerCase):
         self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(slug)], [])  # هیچ ردپایی در پوشهٔ نصب
         self.assertFalse([p for p in self.tmp.iterdir() if p.name.startswith(".staging")])
         self.assertFalse(PluginRecord.objects.exists())
+
+    def test_extraction_does_not_replace_an_existing_file(self):
+        dest = self.tmp / "extraction"
+        (dest / "demo_pkg").mkdir(parents=True)
+        existing = dest / "demo_pkg" / "plugin.json"
+        existing.write_bytes(b"fixture")
+        with self.assertRaises(PackageError):
+            extract_to(pkg(), dest)
+        self.assertEqual(existing.read_bytes(), b"fixture")
 
     def test_corrupt_zip(self):
         with self.assertRaises(InstallError) as cm:
@@ -250,6 +262,38 @@ class PlaceAndLifecycleTests(InstallerCase):
         self.assertFalse(rec.is_active)
         self.assertEqual(PluginPackage.objects.get().fingerprint, rec.fingerprint)
 
+    def test_install_refuses_untrusted_parent_and_symlink(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        parent = self.tmp / "untrusted"
+        parent.mkdir(mode=0o700)
+        (parent / "link").symlink_to(parent, target_is_directory=True)
+        for root, mode in ((parent / "new", 0o770), (parent / "link", 0o700)):
+            with self.subTest(root=root):
+                parent.chmod(mode)
+                try:
+                    with override_settings(RAVIX_PLUGIN_INSTALL_DIR=root), self.assertRaises(InstallError):
+                        self.local(pkg())
+                finally:
+                    parent.chmod(0o700)
+                self.assertFalse((parent / "new").exists())
+                self.assertFalse((parent / "demo_pkg").exists())
+                self.assertFalse(PluginPackage.objects.exists())
+
+    def test_missing_managed_file_primitives_leaves_install_and_uninstall_unchanged(self):
+        data = pkg()
+        signature, key_id = sig_for(data)
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            installer.install_from_file(data, self.admin, signature=signature, key_id=key_id)
+        self.assertFalse((self.tmp / "demo_pkg").exists())
+        self.local(pkg())
+        rec = services.install("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            services.uninstall(rec.slug, self.admin, remove_files=True)
+        self.assertTrue(PluginRecord.objects.filter(pk=rec.pk).exists())
+        self.assertTrue((self.tmp / "demo_pkg" / "plugin.json").exists())
+        self.assertFalse(PluginBackup.objects.exists())
+
     def test_refuses_overwrite_existing_dir(self):
         self.write_plugin("demo_pkg")
         with self.assertRaisesMessage(InstallError, "بازنویسی نمی‌کنیم"):
@@ -305,6 +349,21 @@ class PlaceAndLifecycleTests(InstallerCase):
         self.assertFalse(PluginRecord.objects.exists())
 
 
+    def test_removed_plugin_restore_preserves_an_existing_target(self):
+        self.local(pkg())
+        services.install("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
+        services.uninstall("demo_pkg", self.admin, remove_files=True)
+        backup = PluginBackup.objects.get()
+        target = self.tmp / "demo_pkg"
+        target.mkdir()
+        (target / "marker").write_text("keep")
+        with mock.patch.object(installer.discovery, "find", return_value=None), self.assertRaises(InstallError):
+            installer.rollback(backup.pk, self.admin)
+        self.assertEqual((target / "marker").read_text(), "keep")
+        backup.refresh_from_db()
+        self.assertIsNone(backup.restored_at)
+
+
 class UpgradeRollbackTests(InstallerCase):
     def setUp(self):
         super().setUp()
@@ -330,6 +389,125 @@ class UpgradeRollbackTests(InstallerCase):
         services.approve_update("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
         self.assertEqual(PluginRecord.objects.get().version, "1.1.0")
 
+    def test_backup_digest_is_calculated_without_reopening_the_path(self):
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("path reopened")):
+            item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                         PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(hashlib.sha256((self.backups / item.archive).read_bytes()).hexdigest(), item.archive_sha256)
+
+    def test_backup_refuses_directories_writable_by_other_accounts(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        self.backups.chmod(0o770)
+        try:
+            with self.assertRaises(InstallError):
+                installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                      PluginBackup.Reason.UPGRADE, was_active=False)
+        finally:
+            self.backups.chmod(0o700)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_legacy_backup_permissions_and_rollback(self):
+        backup_id = uuid.UUID("11111111-2222-4333-8444-555555555555")
+        with mock.patch.object(installer, "uuid") as fixture_uuid:
+            fixture_uuid.uuid4.return_value = backup_id
+            self.upgrade()
+        item = PluginBackup.objects.get()
+        self.assertRegex(item.archive, r"^backup-[0-9a-f]{32}\.zip$")
+        self.assertEqual(item.slug, "demo_pkg")
+        self.assertEqual(item.archive, "backup-11111111222243338444555555555555.zip")
+        parent = self.backups / "demo_pkg"
+        parent.mkdir(mode=0o700)
+        original = self.backups / "backup-11111111222243338444555555555555.zip"
+        legacy_archive = parent / "previous.zip"
+        original.rename(legacy_archive)
+        item.archive = "demo_pkg/previous.zip"
+        item.save(update_fields=["archive"])
+        with mock.patch.object(os.path, "samestat", return_value=False), self.assertRaises(InstallError):
+            installer._archive_bytes(item)
+        parent.chmod(0o770)
+        try:
+            with self.assertRaises(InstallError):
+                installer._archive_bytes(item)
+        finally:
+            parent.chmod(0o700)
+        restored_bytes = installer._archive_bytes(item)
+        self.assertEqual(hashlib.sha256(restored_bytes).hexdigest(), item.archive_sha256)
+        installer.rollback(item.pk, self.admin)
+        self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)
+        installer._remove_backup(item)
+        self.assertFalse(legacy_archive.exists())
+
+    def test_restore_refuses_archive_writable_by_other_accounts(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX directory permissions are required")
+        item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                     PluginBackup.Reason.UPGRADE, was_active=False)
+        archive = self.backups / item.archive
+        info = archive.stat()
+        archive.chmod(0o660)
+        try:
+            with self.assertRaises(InstallError):
+                installer._archive_bytes(item)
+        finally:
+            archive.chmod(info.st_mode & 0o777)
+        self.assertEqual(installer._archive_bytes(item), archive.read_bytes())
+
+    def test_cleanup_refuses_to_delete_when_directory_handles_are_unavailable(self):
+        item = installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                     PluginBackup.Reason.UPGRADE, was_active=False)
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            installer._remove_backup(item)
+        self.assertTrue((self.backups / item.archive).is_file())
+        self.assertTrue(PluginBackup.objects.filter(pk=item.pk).exists())
+
+    def test_backup_cleanup_keeps_replacement_parent_untouched(self):
+        parent = self.backups
+        moved = self.backups.with_name(self.backups.name + "-moved")
+        self.addCleanup(__import__("shutil").rmtree, moved, True)
+        digest = hashlib.file_digest
+
+        def replace_parent(stream, algorithm):
+            result = digest(stream, algorithm)
+            created, = parent.iterdir()
+            parent.rename(moved)
+            parent.mkdir()
+            (parent / created.name).write_bytes(b"replacement")
+            return result
+
+        with mock.patch.object(installer.hashlib, "file_digest", side_effect=replace_parent), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        replacement, = parent.iterdir()
+        self.assertEqual(replacement.read_bytes(), b"replacement")
+        self.assertFalse(PluginBackup.objects.exists())
+        self.assertEqual(list(moved.iterdir()), [])
+
+    def test_backup_interruption_removes_incomplete_archive(self):
+        with mock.patch.object(installer.hashlib, "file_digest", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                      PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_backup_creation_refuses_missing_descriptor_capabilities(self):
+        with mock.patch.object(os, "supports_dir_fd", set()), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_backup_creation_rejects_symlink_in_configured_root_ancestors(self):
+        alias = self.backups / "alias"
+        alias.symlink_to(self.tmp, target_is_directory=True)
+        with override_settings(RAVIX_PLUGIN_BACKUP_DIR=alias / "backups"), self.assertRaises(InstallError):
+            installer.make_backup(self.rec, self.tmp / "demo_pkg", self.admin,
+                                  PluginBackup.Reason.UPGRADE, was_active=False)
+        self.assertFalse((self.tmp / "backups").exists())
+        self.assertFalse(PluginBackup.objects.exists())
+
     def test_upgrade_must_be_newer(self):
         for v in ("1.0.0", "0.9.0"):
             with self.assertRaisesMessage(InstallError, "جدیدتر نیست"):
@@ -351,20 +529,52 @@ class UpgradeRollbackTests(InstallerCase):
 
     def test_failed_swap_restores_everything(self):
         PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
-        real = os.rename
-        calls = {"n": 0}
+        real = installer.exchange_entries
 
-        def flaky(a, b):
-            calls["n"] += 1
-            if ".staging" in str(a) and str(b).endswith("demo_pkg"):  # فقط جایگذاری نسخهٔ جدید شکست می‌خورد
+        def fail_actual_exchange(a, b, **kwargs):
+            if a == "demo_pkg" and b == "demo_pkg":
                 raise OSError(5, "I/O error")
-            return real(a, b)
-        with mock.patch("apps.plugins.installer.os.rename", side_effect=flaky), self.assertRaises(InstallError):
+            return real(a, b, **kwargs)
+
+        with mock.patch.object(installer, "exchange_entries", side_effect=fail_actual_exchange), self.assertRaises(InstallError):
             self.upgrade()
         self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)  # نسخهٔ قبلی سر جایش
         self.assertTrue(PluginRecord.objects.get().is_active)  # وضعیت فعال برگشت
         self.assertFalse(PluginBackup.objects.exists())
         self.assertFalse(PluginOperationLock.objects.exists())
+
+    def test_unavailable_exchange_preserves_active_version(self):
+        PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
+        with mock.patch.object(installer, "exchange_entries", side_effect=OSError(95, "unsupported")), self.assertRaises(InstallError):
+            self.upgrade()
+        self.assertEqual(fingerprint(self.tmp / "demo_pkg"), self.fp1)
+        self.assertTrue(PluginRecord.objects.get().is_active)
+        self.assertFalse(PluginBackup.objects.exists())
+
+    def test_uncertain_publication_retains_old_tree_and_backup(self):
+        PluginRecord.objects.filter(pk=self.rec.pk).update(is_active=True)
+        real_exchange = installer.exchange_entries
+        real_identity = installer.entry_info
+        published = False
+
+        def exchange(a, b, **kwargs):
+            nonlocal published
+            real_exchange(a, b, **kwargs)
+            published = a == "demo_pkg" and b == "demo_pkg"
+
+        def entry_info(fd, name):
+            if published:
+                raise OSError(5, "verification unavailable")
+            return real_identity(fd, name)
+
+        with (mock.patch.object(installer, "exchange_entries", side_effect=exchange),
+              mock.patch.object(installer, "entry_info", side_effect=entry_info),
+              self.assertRaises(installer.SwapNeedsRecovery)):
+            self.upgrade()
+        old, = self.tmp.glob(".staging-*/demo_pkg")
+        self.assertEqual(fingerprint(old), self.fp1)
+        self.assertFalse(PluginRecord.objects.get().is_active)
+        self.assertTrue(PluginBackup.objects.exists())
 
     def test_rollback_restores_previous_version(self):
         self.upgrade()
@@ -408,7 +618,7 @@ class UpgradeRollbackTests(InstallerCase):
                 self.upgrade(v)
                 services.approve_update("demo_pkg", self.admin, fingerprint(self.tmp / "demo_pkg"))
         self.assertEqual(PluginBackup.objects.count(), 2)
-        self.assertEqual(len(list((self.backups / "demo_pkg").iterdir())), 2)
+        self.assertEqual(len(list(self.backups.glob("backup-*.zip"))), 2)
 
 
 class MigrationRollbackTests(InstallerCase):

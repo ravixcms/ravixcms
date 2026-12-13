@@ -189,7 +189,15 @@ def apply_filter(name, value, **ctx):
     return value
 
 
-def run_action(name, **ctx):
+_MISSING_ACTION_NAME = object()
+
+
+def run_action(name=_MISSING_ACTION_NAME, /, **ctx):
+    """Dispatch an action, accepting the legacy keyword form for its name."""
+    if name is _MISSING_ACTION_NAME:
+        if "name" not in ctx:
+            raise TypeError("run_action() missing required argument: 'name'")
+        name = ctx.pop("name")
     if name not in HOOKS or HOOKS[name] != "action" or not state.active_plugins():
         return
     from apps.core.modules import hook_allowed

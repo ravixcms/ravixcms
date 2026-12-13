@@ -5,6 +5,7 @@ import time
 
 from django.conf import settings
 from django.core.cache import caches
+from django.core.cache.backends.redis import RedisCache
 
 from apps.core.clientip import client_ip as _client_ip
 
@@ -60,7 +61,7 @@ def _fallback_cache():
     return None
 
 
-def _with_cache(fn):
+def _with_cache(fn, *, api_counter=False):
     """fn را روی کش اصلی اجرا می‌کند. اگر کش خراب بود (پوشهٔ کش نیست/قابل‌نوشتن نیست، Redis قطع است و …)،
     به کش جدولی در دیتابیس برمی‌گردد و هشدار لاگ می‌کند؛ محافظت در برابر حدس رمز خاموش نمی‌شود.
     اگر کش جایگزین هم خراب باشد (یعنی دیتابیس هم خراب است و ورود هرچه باشد ممکن نیست) خطا بالا می‌آید."""
@@ -80,8 +81,11 @@ def _with_cache(fn):
         now = time.monotonic()
         if _last_warn is None or now - _last_warn >= _WARN_EVERY:
             _last_warn = now
-            logger.warning(cli_gettext("The main cache used for login throttling is broken (%s: %s); the database cache table is used instead. Check the cache folder / Redis."),
-                           type(exc).__name__, exc)
+            if api_counter:
+                logger.warning("The REST API throttle cache is unavailable; using the database cache table (%s).", type(exc).__name__)
+            else:
+                logger.warning(cli_gettext("The main cache used for login throttling is broken (%s: %s); the database cache table is used instead. Check the cache folder / Redis."),
+                               type(exc).__name__, exc)
         return fn(fb)
 
 
@@ -92,6 +96,16 @@ def _bump_on(c, key: str, ttl: int = COUNT_SECONDS) -> int:
     except ValueError:
         c.set(key, 1, ttl)
         return 1
+
+
+def increment_counter(key: str, ttl: int, *, primary_only=False) -> int:
+    """Increment an expiring counter using the project's throttle cache fallback."""
+    if primary_only:
+        primary = caches["default"]
+        if not isinstance(primary, RedisCache):
+            raise RuntimeError("API rate limiting requires Redis in primary-only mode.")
+        return _bump_on(primary, key, ttl)
+    return _with_cache(lambda cache: _bump_on(cache, key, ttl), api_counter=True)
 
 
 def is_locked(request, identifier: str) -> bool:

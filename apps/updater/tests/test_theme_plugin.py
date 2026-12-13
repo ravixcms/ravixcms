@@ -1,6 +1,7 @@
 """ارتقای قالب (اعتبارسنجی، پشتیبان، بازگشت خودکار) و واگذاری ارتقای افزونه به نصب‌کنندهٔ موجود."""
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -56,8 +57,18 @@ class ThemeUpgrade(UpdaterCase):
         self.assertEqual((run.status, run.from_version, run.to_version), ("succeeded", "0.1.0", "0.2.0"))
         self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.2.0")
         self.assertEqual(registry.get_theme("mytheme").version, "0.2.0")
-        self.assertTrue(run.backup["dir"])
+        self.assertRegex(run.backup["dir"], r"^\d{8}-\d{6}-theme-[a-z0-9_]+$")
         self.assertFalse(UpdateLock.objects.exists())
+
+    def test_registry_record_outside_theme_roots_is_rejected(self):
+        self.publish_theme("0.2.0")
+        installed = registry.get_theme("mytheme")
+        outside = self.make_theme("0.1.0", self.base / "unmanaged")
+        with mock.patch.object(registry, "get_themes", return_value={"mytheme": replace(installed, path=outside)}):
+            with self.assertRaises(UpdateBlocked):
+                self.apply()
+        self.assertEqual((outside / "static/marker.txt").read_text(), "0.1.0")
+        self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.1.0")
 
     def test_unsigned_or_foreign_signed_theme_rejected_and_unchanged(self):
         self.publish_theme("0.2.0", seed=None)
@@ -99,6 +110,43 @@ class ThemeUpgrade(UpdaterCase):
         run = UpdateRun.objects.first()
         self.assertEqual(run.status, "rolled_back")
         self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.1.0")
+        self.assertFalse(UpdateLock.objects.exists())
+
+    def test_theme_swap_preserves_original_if_second_rename_fails(self):
+        self.publish_theme("0.2.0")
+        original_rename = pipeline.rename_noreplace
+        rename_count = 0
+
+        def rename_with_failed_install(*args, **kwargs):
+            nonlocal rename_count
+            rename_count += 1
+            if rename_count == 2:
+                raise OSError("staging rename failed")
+            return original_rename(*args, **kwargs)
+
+        with mock.patch.object(pipeline, "rename_noreplace", side_effect=rename_with_failed_install), self.assertRaises(UpdateError):
+            self.apply()
+        self.assertEqual(rename_count, 3)
+        self.assertEqual(UpdateRun.objects.first().status, "rolled_back")
+        self.assertEqual((self.themes / "mytheme/static/marker.txt").read_text(), "0.1.0")
+
+    def test_failed_rollback_retains_the_original_in_work(self):
+        self.publish_theme("0.2.0")
+        original_rename = pipeline.rename_noreplace
+        rename_count = 0
+
+        def stop_after_saving_original(*args, **kwargs):
+            nonlocal rename_count
+            rename_count += 1
+            if rename_count > 1:
+                raise FileExistsError("destination unavailable")
+            return original_rename(*args, **kwargs)
+
+        with mock.patch.object(pipeline, "rename_noreplace", side_effect=stop_after_saving_original), self.assertRaises(UpdateError):
+            self.apply()
+        self.assertEqual(UpdateRun.objects.first().status, "needs_recovery")
+        marker, = (self.base / "work").glob("*/old/mytheme/static/marker.txt")
+        self.assertEqual(marker.read_text(), "0.1.0")
         self.assertFalse(UpdateLock.objects.exists())
 
     def test_theme_requiring_other_core_rejected(self):

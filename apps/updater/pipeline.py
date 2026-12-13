@@ -12,6 +12,7 @@ from django.utils.translation import gettext
 import logging
 import os
 import shutil
+import stat
 import traceback
 import uuid
 from contextlib import contextmanager
@@ -31,6 +32,7 @@ from . import backup as backups
 from . import lifecycle as lifecycle_mod
 from . import package, signing, sources, venvs, versions
 from .errors import UpdateBlocked, UpdateBusy, UpdateError
+from apps.core.managed_fs import directory, entry_info, rename_noreplace
 from .logs import sanitize
 from .models import UpdateJob, UpdateLock, UpdateRun
 from .runner import SubprocessRunner
@@ -394,7 +396,11 @@ def _db_restore(backend, info: dict, holder: str, run: UpdateRun):
     snap = _history_snapshot()
     job_rows = list(UpdateJob.objects.values())
     lock_rows = list(UpdateLock.objects.filter(holder=holder).values())
-    backend.restore(d / info["db_file"])
+    archive = backups.managed_child(d, info["db_file"])
+    if isinstance(backend, (backups.PostgresBackend, backups.SqliteBackend, backups.MysqlBackend)):
+        backend.restore(archive, expected_sha256=info["db_sha256"])
+    else:
+        backend.restore(archive)
     has_jobs = UpdateJob._meta.db_table in connection.introspection.table_names()  # a backup from before the job table has none
     _restore_table(UpdateLock, [])  # قفل‌ها و کارها به ردیف‌های تاریخچه ارجاع دارند؛ اول خالی، بعد تاریخچه، بعد کارها و قفل جاری
     if has_jobs:
@@ -594,7 +600,7 @@ def _auto_rollback(run, holder, root, old_dir, work, backend, swapped, db_touche
             problems.append((gettext("Database restore: %(sanitize)s") % {"sanitize": sanitize(exc)}))
             step(run, "rollback_db", False, str(exc))
     done_files = False
-    if swapped or old_dir.exists():
+    if old_dir.is_dir():
         try:
             entries = [e for e in package.CORE_ENTRIES if (old_dir / e).exists() or (root / e).exists()]
             for e in entries:
@@ -606,13 +612,14 @@ def _auto_rollback(run, holder, root, old_dir, work, backend, swapped, db_touche
                         cur.unlink()
                     cur.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(old_dir / e, cur)
-            done_files = True
+            done_files = versions.disk_version(root) == run.from_version
         except Exception as exc:  # noqa: BLE001
             problems.append((gettext("Restoring files from the set-aside version: %(sanitize)s") % {"sanitize": sanitize(exc)}))
     if swapped and not done_files:
         try:  # راه دوم: آرشیو پشتیبان
             d = backups.verify_backup(run.backup)
-            tmp = backups.extract_archive(d / run.backup["files_archive"], work / "restore")
+            tmp = backups.extract_archive(backups.managed_child(d, run.backup["files_archive"]), work / "restore",
+                                          expected_sha256=run.backup["files_sha256"])
             swap_entries(root, tmp, package.CORE_ENTRIES, work / "old2", remove_missing=True)
             done_files = True
         except Exception as exc:  # noqa: BLE001
@@ -671,12 +678,12 @@ def recover_run(run_id: int, *, db_backend=None, root: Path | None = None, lifec
     try:
         with update_lock("prepare-recover", run) as holder:
             info = run.backup
-            backups.verify_backup(info)
+            d = backups.verify_backup(info)
             step(run, "recover_verify", True, info["dir"])
             _set_lock(holder, "apply-recover")
             work = _work_dir()
-            d = backups.backup_dir() / info["dir"]
-            tmp = backups.extract_archive(d / info["files_archive"], work / "restore")
+            tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore",
+                                          expected_sha256=info["files_sha256"])
             swap_entries(root, tmp, package.CORE_ENTRIES, work / "old", remove_missing=True)
             step(run, "recover_files", True)
             if "code_check" in done:  # the migrations had (or were about to) start: the database goes back too
@@ -700,11 +707,13 @@ def recover_run(run_id: int, *, db_backend=None, root: Path | None = None, lifec
         return run
     except UpdateBusy:
         raise
-    except UpdateError as exc:
+    except (UpdateError, OSError) as exc:
         step(run, "recover_failed", False, sanitize(exc))
         run.recovery = recovery_text(run)
         run.status = UpdateRun.Status.NEEDS_RECOVERY
         safe_save(run)
+        if isinstance(exc, OSError):
+            raise UpdateError(sanitize(exc)) from None
         raise
     finally:
         if work:
@@ -733,7 +742,7 @@ def rollback_run(run_id: int, user=None, *, confirm_data_loss: bool = False, run
         with update_lock("prepare-rollback", run) as holder:
             UpdateLock.objects.filter(holder=holder).update(run=run)
             info = parent.backup
-            backups.verify_backup(info)
+            d = backups.verify_backup(info)
             step(run, "backup_verify", True, info["dir"])
             disk = versions.disk_version(root)
             if disk != parent.to_version:
@@ -744,8 +753,8 @@ def rollback_run(run_id: int, user=None, *, confirm_data_loss: bool = False, run
             work = _work_dir()
             _set_lock(holder, "apply-rollback")
             try:
-                d = backups.backup_dir() / info["dir"]
-                tmp = backups.extract_archive(d / info["files_archive"], work / "restore")
+                tmp = backups.extract_archive(backups.managed_child(d, info["files_archive"]), work / "restore",
+                                          expected_sha256=info["files_sha256"])
                 swap_entries(root, tmp, package.CORE_ENTRIES, work / "old", remove_missing=True)
                 step(run, "restore_files", True)
                 _db_restore(backend, info, holder, run)
@@ -790,8 +799,10 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
     if slug == "default":
         raise UpdateBlocked(gettext("The default theme is updated together with the core package."))
     from apps.themes import registry
-    from apps.themes.manifest import inspect_theme_dir
+    from apps.themes.manifest import SLUG_RE, inspect_theme_dir
 
+    if not SLUG_RE.fullmatch(slug):
+        raise UpdateBlocked(gettext("Invalid theme identifier."))
     src = source or sources.get_source()
     index = src.index()
     entries = index["themes"].get(slug)
@@ -810,10 +821,17 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
         if not cand:
             raise UpdateBlocked(gettext("There is no compatible new version for this theme."))
         entry = max(cand, key=lambda x: versions.parse(x["version"]) or (0, 0, 0))
+    path = Path(installed.path)
+    roots = {Path(root).resolve() for root in settings.RAVIX_THEME_DIRS}
+    if (not installed.valid or installed.slug != slug or path.name != slug
+            or path.parent.resolve() not in roots or path.is_symlink()):
+        raise UpdateBlocked(gettext("The installed theme path is invalid."))
+    installed_name = installed.slug
+    target = backups.managed_child(path.parent, installed_name)
     run = _new_run("theme", slug, UpdateRun.Kind.UPGRADE, entry["version"], user, src.ref)
     run.from_version = installed.version
     safe_save(run)
-    work = None
+    work = work_identity = None
     try:
         with update_lock(f"prepare-theme:{slug}", run) as holder:
             UpdateLock.objects.filter(holder=holder).update(run=run)
@@ -824,6 +842,8 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
                 raise UpdateBlocked((gettext("Incompatible: %(problems)s") % {"problems": gettext("; ").join(problems)}))
             data = fetch_verified(src, "theme", slug, entry, run)
             work = _work_dir()
+            with directory(work) as work_fd:
+                work_identity = os.fstat(work_fd)
             tree = package.extract(data, work / "pkg")
             ex = package.validate_theme(tree, slug, entry["version"])
             ravin_spec = getattr(inspect_theme_dir(tree), "ravix", "")
@@ -835,45 +855,73 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
                 run.recovery = gettext("Dry run: the package was downloaded and fully validated but no files were changed.")
                 finish(run, UpdateRun.Status.SUCCEEDED)
                 return run
-            target = Path(installed.path)
-            run.backup = backups.create_dir_backup(f"theme-{slug}-{installed.version}", target)
+            with directory(target.parent) as preflight_fd:
+                preflight_parent = os.fstat(preflight_fd)
+                preflight_original = entry_info(preflight_fd, installed_name)
+            run.backup = backups.create_dir_backup(target)
             run.recovery = recovery_text(run)
             step(run, "backup", True, run.backup["dir"])
             backups.verify_backup(run.backup)
             _set_lock(holder, f"apply-theme:{slug}")
             old = work / "old"
             old.mkdir()
-            try:
-                os.replace(target, old / slug)
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise UpdateError(gettext("Invalid managed backup or theme path."))
+            with directory(target.parent) as target_fd, directory(old) as old_fd, directory(tree.parent) as tree_fd:
+                original = entry_info(target_fd, installed_name)
+                staged = entry_info(tree_fd, tree.name)
+                if (not os.path.samestat(preflight_parent, os.fstat(target_fd))
+                        or not os.path.samestat(preflight_original, original)
+                        or not stat.S_ISDIR(original.st_mode) or not stat.S_ISDIR(staged.st_mode)
+                        or original.st_dev != os.fstat(old_fd).st_dev
+                        or staged.st_dev != os.fstat(target_fd).st_dev):
+                    raise UpdateError(gettext("Invalid managed backup or theme path."))
+                moved = installed_new = False
                 try:
-                    shutil.move(str(tree), str(target))
-                except BaseException:
-                    shutil.rmtree(target, ignore_errors=True)
-                    os.replace(old / slug, target)
-                    raise
-                registry.clear_cache()
-                info = inspect_theme_dir(target)
-                if not info.valid or info.version != entry["version"]:
-                    raise UpdateError((gettext("The theme could not be verified after replacement: %(items)s") % {"items": gettext("; ").join(info.errors[:3])}))
-                step(run, "verify", True)
-            except BaseException as exc:  # noqa: BLE001
-                err = sanitize(exc)
-                step(run, "failed", False, err)
-                ok = False
-                try:
-                    if (old / slug).exists():
-                        shutil.rmtree(target, ignore_errors=True)
-                        os.replace(old / slug, target)
+                    rename_noreplace(installed_name, installed_name, src_dir_fd=target_fd, dst_dir_fd=old_fd)
+                    moved = True
+                    if not os.path.samestat(original, entry_info(old_fd, installed_name)):
+                        raise UpdateError(gettext("Invalid managed backup or theme path."))
+                    rename_noreplace(tree.name, installed_name, src_dir_fd=tree_fd, dst_dir_fd=target_fd)
+                    installed_new = True
+                    if not os.path.samestat(staged, entry_info(target_fd, installed_name)):
+                        raise UpdateError(gettext("Invalid managed backup or theme path."))
+                    with directory(target.parent) as published_fd:
+                        if not os.path.samestat(os.fstat(target_fd), os.fstat(published_fd)):
+                            raise UpdateError(gettext("Invalid managed backup or theme path."))
                     registry.clear_cache()
-                    ok = inspect_theme_dir(target).version == run.from_version
-                except Exception as e2:  # noqa: BLE001
-                    err += (gettext("\nRestore: %(sanitize)s") % {"sanitize": sanitize(e2)})
-                step(run, "rollback_files", ok, "")
-                run.recovery = gettext("The theme was rolled back to the previous version.") if ok else recovery_text(run)
-                finish(run, UpdateRun.Status.ROLLED_BACK if ok else UpdateRun.Status.NEEDS_RECOVERY, err)
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                raise UpdateError((gettext("The theme upgrade failed (%(status)s): %(err)s") % {"status": run.get_status_display(), "err": err})) from None
+                    info = inspect_theme_dir(target)
+                    if not info.valid or info.version != entry["version"]:
+                        raise UpdateError((gettext("The theme could not be verified after replacement: %(items)s") % {"items": gettext("; ").join(info.errors[:3])}))
+                    step(run, "verify", True)
+                except BaseException as exc:  # noqa: BLE001
+                    err = sanitize(exc)
+                    step(run, "failed", False, err)
+                    ok = False
+                    try:
+                        if moved:
+                            if not os.path.samestat(original, entry_info(old_fd, installed_name)):
+                                raise UpdateError(gettext("Invalid managed backup or theme path."))
+                            if installed_new:
+                                if not os.path.samestat(staged, entry_info(target_fd, installed_name)):
+                                    raise UpdateError(gettext("Invalid managed backup or theme path."))
+                                # Preserve a tree with unexpected identity until recovery.
+                                rename_noreplace(installed_name, ".rejected", src_dir_fd=target_fd, dst_dir_fd=old_fd)
+                                if not os.path.samestat(staged, entry_info(old_fd, ".rejected")):
+                                    raise UpdateError(gettext("Invalid managed backup or theme path."))
+                            rename_noreplace(installed_name, installed_name, src_dir_fd=old_fd, dst_dir_fd=target_fd)
+                        registry.clear_cache()
+                        with directory(target.parent) as published_fd:
+                            ok = (os.path.samestat(os.fstat(target_fd), os.fstat(published_fd))
+                                  and os.path.samestat(original, entry_info(published_fd, installed_name)))
+                    except Exception as e2:  # noqa: BLE001
+                        err += (gettext("\nRestore: %(sanitize)s") % {"sanitize": sanitize(e2)})
+                    step(run, "rollback_files", ok, "")
+                    run.recovery = gettext("The theme was rolled back to the previous version.") if ok else recovery_text(run)
+                    finish(run, UpdateRun.Status.ROLLED_BACK if ok else UpdateRun.Status.NEEDS_RECOVERY, err)
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    raise UpdateError((gettext("The theme upgrade failed (%(status)s): %(err)s") % {"status": run.get_status_display(), "err": err})) from None
             run.restart_required = not _restart_hosting_app()
             run.recovery = gettext("The theme was updated. Restart the service to apply it in all processes.")
             finish(run, UpdateRun.Status.SUCCEEDED)
@@ -889,8 +937,13 @@ def apply_theme(slug: str, version: str | None = None, user=None, *, source=None
             finish(run, UpdateRun.Status.FAILED, (gettext("Unexpected error: %(exc)s") % {"exc": exc}))
         raise UpdateError(gettext("An unexpected error occurred; the details were recorded in the history.")) from exc
     finally:
-        if work:
-            shutil.rmtree(work, ignore_errors=True)
+        if work_identity is not None and run.status != UpdateRun.Status.NEEDS_RECOVERY:
+            try:
+                with directory(work.parent) as parent_fd:
+                    if os.path.samestat(work_identity, entry_info(parent_fd, work.name)):
+                        shutil.rmtree(work.name, dir_fd=parent_fd, ignore_errors=True)
+            except OSError:
+                logger.warning("Could not safely remove theme update work directory for run %s", run.pk)
 
 
 # ------------------------------------------------------------------ افزونه (واگذار به نصب‌کنندهٔ موجود)

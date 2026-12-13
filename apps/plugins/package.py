@@ -8,14 +8,17 @@
 from django.utils.translation import gettext
 import hashlib
 import io
+import os
 import stat
 import tempfile
 import zipfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from django.conf import settings
 
+from apps.core.managed_fs import directory
 from apps.plugins.integrity import MAX_FILES, MAX_TOTAL_BYTES, IntegrityError, fingerprint
 from apps.plugins.manifest import MANIFEST_FILE, MAX_MANIFEST_BYTES, Manifest, ManifestError, parse_manifest
 
@@ -43,7 +46,7 @@ def _safe_members(zf: zipfile.ZipFile):
     seen, files, total, root = set(), [], 0, None
     for info in infos:
         name = info.filename
-        if "\\" in name or name.startswith("/") or "\x00" in name:
+        if "\\" in name or name.startswith("/") or info.orig_filename != name or "\x00" in name:
             raise PackageError((gettext("Invalid file name: %(name)s") % {"name": repr(name)}))
         parts = PurePosixPath(name).parts
         if not parts or any(p in ("..", "") for p in parts) or (len(parts[0]) == 2 and parts[0][1] == ":"):
@@ -84,21 +87,38 @@ def extract_to(data: bytes, dest: Path) -> str:
         raise PackageError(gettext("The zip file is not valid."))
     with zf:
         root, files = _safe_members(zf)
-        written = 0
-        for info in files:
-            target = (dest / PurePosixPath(info.filename)).resolve()
-            if dest.resolve() not in target.parents:
-                raise PackageError(gettext("The path is outside the destination folder."))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as out:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > MAX_TOTAL_BYTES:
-                        raise PackageError(gettext("The extracted size of the package exceeds the allowed limit."))
-                    out.write(chunk)
+        if not {os.mkdir, os.open} <= os.supports_dir_fd:
+            raise PackageError(gettext("The path is outside the destination folder."))
+        try:
+            with directory(dest) as root_fd:
+                identity = os.fstat(root_fd)
+                written = 0
+                for info in files:
+                    *parents, name = PurePosixPath(info.filename).parts
+                    with ExitStack() as stack:
+                        fd = root_fd
+                        for part in parents:
+                            try:
+                                os.mkdir(part, 0o755, dir_fd=fd)
+                            except FileExistsError:
+                                pass
+                            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                            stack.callback(os.close, fd)
+                            child = os.fstat(fd)
+                            if child.st_uid != os.geteuid() or child.st_mode & 0o022:
+                                raise PackageError(gettext("The path is outside the destination folder."))
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                        with zf.open(info) as src, os.fdopen(os.open(name, flags, 0o644, dir_fd=fd), "wb") as out:
+                            while chunk := src.read(65536):
+                                written += len(chunk)
+                                if written > MAX_TOTAL_BYTES:
+                                    raise PackageError(gettext("The extracted size of the package exceeds the allowed limit."))
+                                out.write(chunk)
+                with directory(dest) as published_fd:
+                    if not os.path.samestat(identity, os.fstat(published_fd)):
+                        raise PackageError(gettext("The path is outside the destination folder."))
+        except OSError as exc:
+            raise PackageError(gettext("The path is outside the destination folder.")) from exc
     return root
 
 

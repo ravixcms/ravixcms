@@ -16,8 +16,11 @@ def html_root(response):
 class SetLanguageViewTests(TestCase):
     url = "/i18n/setlang/"
 
+    def post_language(self, **data):
+        return self.client.post(self.url, data, headers={"Origin": "http://testserver"})
+
     def test_post_sets_cookie_and_redirects_back(self):
-        response = self.client.post(self.url, {"language": "de", "next": "/accounts/login/"})
+        response = self.post_language(language="de", next="/accounts/login/")
         self.assertRedirects(response, "/accounts/login/", fetch_redirect_response=False)
         self.assertEqual(response.cookies[COOKIE].value, "de")
         self.assertEqual(response.cookies[COOKIE]["samesite"], "Lax")
@@ -27,21 +30,22 @@ class SetLanguageViewTests(TestCase):
         self.assertEqual(self.client.get(self.url, {"language": "de"}).status_code, 405)
 
     def test_external_next_is_ignored(self):
-        response = self.client.post(self.url, {"language": "fr", "next": "https://evil.example/x"})
+        response = self.post_language(language="fr", next="https://evil.example/x")
         self.assertEqual(response["Location"], "/")
 
     def test_unknown_language_changes_nothing(self):
-        response = self.client.post(self.url, {"language": "xx", "next": "/accounts/login/"})
+        response = self.post_language(language="xx", next="/accounts/login/")
+        self.assertRedirects(response, "/accounts/login/", fetch_redirect_response=False)
         self.assertNotIn(COOKIE, response.cookies)
 
     def test_code_variants_are_normalised(self):
-        response = self.client.post(self.url, {"language": "pt_BR"})
+        response = self.post_language(language="pt_BR")
         self.assertEqual(response.cookies[COOKIE].value, "pt-br")
 
     def test_signed_in_user_profile_is_updated(self):
         user = make_user()
         self.client.force_login(user)
-        self.client.post(self.url, {"language": "tr", "next": "/panel/"})
+        self.post_language(language="tr", next="/panel/")
         user.refresh_from_db()
         self.assertEqual(user.language, "tr")
 

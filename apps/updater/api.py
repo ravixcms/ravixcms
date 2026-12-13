@@ -9,6 +9,7 @@ from . import versions
 class VersionsAPIView(APIView):
     """نسخهٔ هسته، قراردادها، قالب‌ها، افزونه‌ها و شمای دیتابیس. هیچ مسیر/کلید/رمزی را برنمی‌گرداند."""
 
+    ravix_rate_scope = "admin"
     permission_classes = [HasCapability]
     required_capability = "updates.view"
 

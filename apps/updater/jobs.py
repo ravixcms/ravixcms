@@ -8,10 +8,13 @@
 """
 from __future__ import annotations
 
+import logging
 import os
+import stat
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -83,15 +86,61 @@ def _signal(job: UpdateJob) -> None:
         return
     queue = queue_dir()
     queue.mkdir(parents=True, exist_ok=True)
-    path = queue / str(job.pk)
-    path.write_text("", encoding="utf-8")  # no chmod: the executor never reads it, it only needs the name, and deleting a file needs rights on the folder (2770, group ravix), not on the file
+    with _queue_descriptor() as fd:
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            os.close(os.open(str(job.pk), flags, 0o666, dir_fd=fd))
+        except FileExistsError:
+            pass  # The worker treats the file only as a wake-up signal.
+
+
+@contextmanager
+def _queue_descriptor():
+    if not getattr(os, "O_NOFOLLOW", 0) or not {os.open, os.unlink} <= os.supports_dir_fd:
+        raise OSError("Secure update queue descriptors are unavailable")
+    anchor, *parts = jobs_dir().absolute().parts
+    if not parts or ".." in parts:
+        raise OSError("Invalid update queue path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(anchor, flags)
+        stack.callback(os.close, parent)
+        if os.fstat(parent).st_mode & 0o022:
+            raise OSError("Unsafe update queue ancestor")
+        for index, part in enumerate(parts):
+            parent = os.open(part, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            sticky = index < len(parts) - 1 and info.st_mode & stat.S_ISVTX
+            if info.st_mode & 0o022 and not sticky:
+                raise OSError("Unsafe update queue ancestor")
+        fd = os.open(QUEUE_NAME, flags, dir_fd=parent)
+        stack.callback(os.close, fd)
+        queue = os.fstat(fd)
+        if queue.st_uid != info.st_uid or queue.st_gid != info.st_gid or queue.st_mode & 0o002:
+            raise OSError("Unsafe update queue ownership or permissions")
+        yield fd
+
+
+def _remove_marker(job_id: int) -> None:
+    try:
+        with _queue_descriptor() as fd:
+            os.unlink(str(job_id), dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning("Could not safely remove update job marker")
 
 
 def cancel(job_id: int) -> bool:
-    """A job that has not started can be withdrawn. A running one cannot (a half-done update must finish or roll back)."""
-    n = UpdateJob.objects.filter(pk=job_id, status=UpdateJob.Status.QUEUED).update(status=UpdateJob.Status.CANCELLED, finished_at=_now(),
-                                                                                  message=gettext("Cancelled before it started."))
-    (queue_dir() / str(job_id)).unlink(missing_ok=True)
+    """Withdraw a queued database job, then remove only its wake-up marker."""
+    job = UpdateJob.objects.filter(pk=job_id, status=UpdateJob.Status.QUEUED).only("pk").first()
+    if job is None:
+        return False
+    n = UpdateJob.objects.filter(pk=job.pk, status=UpdateJob.Status.QUEUED).update(status=UpdateJob.Status.CANCELLED, finished_at=_now(),
+                                                                                   message=gettext("Cancelled before it started."))
+    if n:
+        _remove_marker(job.pk)
     return bool(n)
 
 
@@ -147,7 +196,7 @@ def claim_next() -> UpdateJob | None:
     for job in UpdateJob.objects.filter(status=UpdateJob.Status.QUEUED).order_by("id"):
         now = _now()
         if UpdateJob.objects.filter(pk=job.pk, status=UpdateJob.Status.QUEUED).update(status=UpdateJob.Status.RUNNING, pid=os.getpid(), started_at=now, heartbeat=now):
-            (queue_dir() / str(job.pk)).unlink(missing_ok=True)
+            _remove_marker(job.pk)
             job.refresh_from_db()
             return job
     return None
@@ -248,9 +297,20 @@ def run_pending(*, lifecycle=None, **pipeline_kwargs) -> list[UpdateJob]:
         recover_dead(lifecycle=lifecycle, **{k: v for k, v in pipeline_kwargs.items() if k in ("db_backend", "root")})
         while (job := claim_next()) is not None:
             done.append(execute(job, lifecycle=lifecycle, **pipeline_kwargs))
-        if not UpdateJob.objects.filter(status=UpdateJob.Status.QUEUED).exists() and queue_dir().is_dir():
-            for leftover in queue_dir().iterdir():
-                leftover.unlink(missing_ok=True)  # an empty queue must not wake the path unit again
+        try:
+            with _queue_descriptor() as fd:
+                if not UpdateJob.objects.filter(status=UpdateJob.Status.QUEUED).exists():
+                    for name in os.listdir(fd):
+                        if (name.isascii() and name.isdecimal() and len(name) <= 19
+                                and not UpdateJob.objects.filter(pk=int(name), status=UpdateJob.Status.QUEUED).exists()):
+                            try:
+                                os.unlink(name, dir_fd=fd)
+                            except FileNotFoundError:
+                                pass
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logging.getLogger(__name__).warning("Could not safely clean the update queue")
     return done
 
 

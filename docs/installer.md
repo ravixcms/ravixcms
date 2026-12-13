@@ -27,7 +27,7 @@
 - **قفل:** نصب‌شده بودن با `SiteSettings.installed_at` ثبت می‌شود. سایتی که از قبل **حتی یک کاربر** دارد (مثلاً ارتقا از نسخهٔ قبل) هرگز نصب‌پذیر نیست؛ در اولین درخواست خودکار «نصب‌شده» علامت می‌خورد. نصب دوم، حتی هم‌زمان، رد می‌شود (قفل ردیف در تراکنش).
 - **توکن نصب:** روی سرور تازهٔ عمومی، «اولین بازدیدکننده» نباید مدیرکل شود. پس در production فرم یک توکن می‌خواهد:
   1. اگر `RAVIX_INSTALL_TOKEN` تنظیم باشد همان؛
-  2. وگرنه فایل `RAVIX_INSTALL_TOKEN_FILE` (پیش‌فرض `install_token` کنار کد، مجوز 600)؛ اگر نبود، تصادفی ساخته می‌شود و **در لاگ** چاپ می‌گردد؛
+  2. وگرنه فایل `RAVIX_INSTALL_TOKEN_FILE` (پیش‌فرض `install_token` کنار کد، مجوز 600)؛ اگر نبود، تصادفی ساخته و در فایل ذخیره می‌شود؛
   3. دیدنش هر وقت: `python manage.py ravix_install_token`.
 
   پس از نصب فایل توکن پاک می‌شود. در حالت `DEBUG` (توسعه) توکن لازم نیست.
@@ -57,7 +57,7 @@ python manage.py runserver        # SQLite پیش‌فرض؛ http://127.0.0.1:80
 ### آزمایش محلی — یک دستور
 ```bash
 docker compose up -d --build
-docker compose logs ravix | grep "توکن نصب"      # یا: docker compose exec ravix python manage.py ravix_install_token
+docker compose exec ravix python manage.py ravix_install_token
 # مرورگر: http://localhost/install/
 ```
 

@@ -221,6 +221,8 @@ def publish(request):
     try:
         v = services.upload_version(publisher, publisher.user, f.read(), changelog=request.POST.get("changelog", ""),
                                     publish=request.POST.get("publish") in ("1", "true"))
-    except services.HubError as exc:
-        return _err(str(exc), 400)
+    except services.PublicHubError as exc:
+        return _err(exc.public_message, 400)
+    except services.HubError:
+        return _err(gettext("Your request could not be processed."), 400)
     return _json(ser_version(request, v), status=201)

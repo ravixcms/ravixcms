@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 from apps.core import official
@@ -326,6 +327,8 @@ RAVIX_PLUGINS_ALLOW_UNSIGNED = env_bool("RAVIX_PLUGINS_ALLOW_UNSIGNED", False)  
 RAVIX_TRUSTED_PUBLIC_KEYS = env_list("RAVIX_TRUSTED_PUBLIC_KEYS")  # «برچسب:دامنه:کلید_عمومی_base64» (دامنه: plugin، core یا plugin+core)؛ بدون دامنه = هر دو (قدیمی، با هشدار preflight). کلیدهای بیشتر در پنل (مدیرکل)
 # پیش‌فرض‌ها از apps/core/official.py می‌آیند و با متغیر محیطی عوض می‌شوند؛ مقدار خالیِ صریح (RAVIX_OFFICIAL_REGISTRY_URL=) آن را خاموش می‌کند.
 RAVIX_OFFICIAL_REGISTRY_URL = env("RAVIX_OFFICIAL_REGISTRY_URL", official.OFFICIAL_REGISTRY_URL).strip().rstrip("/")  # خالی: مخزن همین نمونه (اگر روشن باشد)
+RAVIX_REGISTRY_PRIVATE_NETWORKS = env_list("RAVIX_REGISTRY_PRIVATE_NETWORKS")
+RAVIX_REGISTRY_CONNECT_PROXY = env("RAVIX_REGISTRY_CONNECT_PROXY", "").strip()
 RAVIX_REVOKED_KEY_IDS = [k.lower() for k in env_list("RAVIX_REVOKED_KEY_IDS")]  # شناسهٔ کلیدهای ابطال‌شده (افزون بر official.REVOKED_KEY_IDS)
 RAVIX_PLUGINS_ENABLED = env_bool("RAVIX_PLUGINS_ENABLED", True)  # false: سیستم افزونه کاملاً خاموش
 # حالت امن (بازیابی): کد هیچ افزونه‌ای بارگذاری یا اجرا نمی‌شود؛ پنل و مدیریت افزونه‌ها کار می‌کند.
@@ -391,6 +394,17 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 # ---------------------------------------------------------------------------
 # Django REST Framework
 # ---------------------------------------------------------------------------
+# Budgets per 60-second window; 0 disables the corresponding policy.
+RAVIX_API_RATE_LIMITS = {
+    "public": env_int("RAVIX_API_PUBLIC_PER_MINUTE", 180),
+    "public_authenticated": env_int("RAVIX_API_PUBLIC_AUTH_PER_MINUTE", 600),
+    "account": env_int("RAVIX_API_ACCOUNT_PER_MINUTE", 120),
+    "admin": env_int("RAVIX_API_ADMIN_PER_MINUTE", 120),
+    "write": env_int("RAVIX_API_WRITE_PER_MINUTE", 30),
+}
+RAVIX_API_CACHE_FAILURE_POLICY = env("RAVIX_API_CACHE_FAILURE_POLICY", "available").strip().lower()
+if RAVIX_API_CACHE_FAILURE_POLICY not in {"available", "unavailable"}:
+    raise ImproperlyConfigured("RAVIX_API_CACHE_FAILURE_POLICY must be available or unavailable.")
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.SessionAuthentication",
@@ -398,6 +412,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "DEFAULT_THROTTLE_CLASSES": ["apps.core.api_throttle.ApiRateThrottle"],
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
     ],

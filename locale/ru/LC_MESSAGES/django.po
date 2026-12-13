@@ -3036,12 +3036,8 @@ msgid "Install token"
 msgstr "Токен установки"
 
 #: apps/installer/forms.py
-msgid ""
-"It is printed in the service log; or run: python manage.py "
-"ravix_install_token"
-msgstr ""
-"Он выводится в журнал службы; или выполните: python manage.py "
-"ravix_install_token"
+msgid "To retrieve it, run: python manage.py ravix_install_token"
+msgstr "Чтобы получить токен, выполните: python manage.py ravix_install_token"
 
 #: apps/installer/forms.py
 msgid "Superadmin username"
@@ -14693,3 +14689,47 @@ msgstr "Как обновлять"
 
 msgid "The server still runs the previous version of this plugin. Restart the server (for example: sudo systemctl restart ravix), then try again."
 msgstr "Сервер всё ещё выполняет предыдущую версию этого плагина. Перезапустите сервер (например: sudo systemctl restart ravix) и повторите попытку."
+
+#: apps/plugins/installer.py
+msgid "The backup file already exists."
+msgstr "Файл резервной копии уже существует."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL backup path."
+msgstr "Недопустимый путь к резервной копии PostgreSQL."
+
+#: apps/updater/backup.py
+msgid "Invalid managed backup or theme path."
+msgstr "Недопустимый путь к управляемой резервной копии или теме."
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL port."
+msgstr "Недопустимый порт PostgreSQL."
+
+#: apps/updater/package.py
+msgid "Conflicting file names in package."
+msgstr "В пакете есть конфликтующие имена файлов."
+
+#: apps/updater/pipeline.py
+msgid "Invalid theme identifier."
+msgstr "Недопустимый идентификатор темы."
+
+#: apps/updater/pipeline.py
+msgid "The installed theme path is invalid."
+msgstr "Недопустимый путь к установленной теме."
+
+#: apps/updater/work.py
+msgid "Duplicate file name in update bundle."
+msgstr "В пакете обновления повторяется имя файла."
+
+#: apps/updater/work.py
+msgid "Invalid update bundle member."
+msgstr "Недопустимая запись в пакете обновления."
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "Недопустимая конфигурация реестра или прокси CONNECT."
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "Не удалось подключиться к реестру."
