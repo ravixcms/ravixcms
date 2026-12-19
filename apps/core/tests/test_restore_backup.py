@@ -22,7 +22,7 @@ class RestoreBackupTests(TestCase):
         self.lock_address = "\0ravix-test-restore-" + self.root.name
         self.enterContext(patch("deploy.restore_backup.RESTORE_LOCK_ADDRESS", self.lock_address))
         self.backups = self.root / "backups"
-        self.backups.mkdir()
+        self.backups.mkdir(mode=0o700)
         self.media = self.root / "media"
         self.media.mkdir()
         (self.media / "changed").write_bytes(b"after backup")
@@ -126,14 +126,15 @@ class RestoreBackupTests(TestCase):
             original(path, expected)
 
         for options in (("--exact",), ()):
-            if not self.media.exists():
-                previous, = self.root.glob(".media.restore-*/previous")
-                previous.rename(self.media)
             with patch.object(restore_backup, "verify_policy", side_effect=verify):
                 self.assertEqual(self.run_restore(*options), 2)
-            previous, = self.root.glob(".media.restore-*/previous")
+            previous, = [p for p in self.root.glob(".media.restore-*/previous") if (p.parent / "next").exists()]
             self.assertEqual((previous / "changed").read_bytes(), b"after backup")
             self.assertEqual((previous.parent / "next" / "changed").read_bytes(), b"from backup")
+
+            self.assertEqual(self.run_restore(*options, "--resume"), 0)
+            self.assertEqual((self.media / "changed").read_bytes(), b"from backup")
+            (self.media / "changed").write_bytes(b"after backup")
 
     def test_permission_application_failure_precedes_database_restore(self):
         for method in ("fchown", "setxattr"):
@@ -155,7 +156,11 @@ class RestoreBackupTests(TestCase):
                 with (patch.object(restore_backup, "snapshot_policy", side_effect=snapshot),
                       patch.object(os, method, side_effect=PermissionError("synthetic permission failure"))):
                     self.assertEqual(self.run_restore("--exact"), 2)
-                self.assertEqual(self.pg.call_count, 1)
+                if method == "fchown" and os.geteuid() != 0:
+                    self.pg.assert_not_called()  # foreign UID must fail in preflight
+                else:
+                    self.assertEqual(self.pg.call_count, 1)
+                    self.assertIn("--list", self.pg.call_args.args[0])
                 self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
 
     def test_destination_file_cannot_confer_setid_on_replacement(self):
@@ -265,8 +270,9 @@ class RestoreBackupTests(TestCase):
     def test_destructive_child_inherits_lock_and_failure_releases_it(self):
         self.pg.side_effect = [None, subprocess.CalledProcessError(1, "pg_restore"), None, None]
         self.assertEqual(self.run_restore(), 2)
-        self.assertEqual(len(self.pg.call_args.kwargs["pass_fds"]), 1)
-        self.assertEqual(self.run_restore(), 0)
+        self.assertEqual(len(set(self.pg.call_args.kwargs["pass_fds"])), 2)
+        self.assertEqual(self.run_restore(), 2)
+        self.assertEqual(self.run_restore("--retry-database"), 0)
 
     def test_insufficient_scratch_space_rejects_before_database(self):
         with patch("deploy.restore_backup.filesystem", return_value=(1, 4096, 0)):
@@ -295,3 +301,191 @@ class RestoreBackupTests(TestCase):
         self.assertEqual(self.pg.call_count, 1)
         self.assertIn("--list", self.pg.call_args.args[0])
         self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def fixed_workspace(self):
+        return patch.object(restore_backup, "workspace", return_value=(self.backups, True))
+
+    def test_br1_p01_fixed_root_without_parent_write(self):
+        number = self.media.stat().st_ino
+        with self.fixed_workspace(), patch("os.access", side_effect=lambda p, *a, **k: p != self.root):
+            for mode in ((), ("--exact",)):
+                self.assertEqual(self.run_restore(*mode), 0)
+                self.assertEqual(self.media.stat().st_ino, number)
+                self.assertEqual((self.media / "changed").read_bytes(), b"from backup")
+
+    def test_br1_p02_missing_data_group(self):
+        uid, gid = os.geteuid() or 101, self.media.stat().st_gid
+        with (patch("os.geteuid", return_value=uid), patch("os.getegid", return_value=gid + 1),
+              patch("os.getgroups", return_value=[])):
+            with self.assertRaisesRegex(ValueError, "owner/group"):
+                restore_backup.check_permissions(self.media, self.root, False,
+                                                 {Path("."): (uid, gid, 0o2750, None, None)})
+        self.pg.assert_not_called()
+
+    def test_br1_p03_custom_unwritable_parent(self):
+        with patch("os.access", side_effect=lambda p, *a, **k: p != self.root):
+            self.assertEqual(self.run_restore("--dry-run"), 2)
+            self.assertEqual(self.run_restore(), 2)
+        self.pg.assert_not_called()
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def test_br1_p04_resume_in_place_after_first_move(self):
+        self.media.chmod(0o2750)
+        original = restore_backup.move_entry
+
+        def interrupt(*args):
+            original(*args)
+            raise OSError("interrupt after first move")
+
+        with self.fixed_workspace():
+            with patch.object(restore_backup, "move_entry", side_effect=interrupt):
+                self.assertEqual(self.run_restore(), 2)
+            self.assertEqual(self.run_restore("--resume"), 0)
+            self.assertTrue((self.media / "added").exists())
+            self.assertEqual(self.run_restore("--exact"), 0)
+            self.assertFalse((self.media / "added").exists())
+        self.assertEqual(stat.S_IMODE(self.media.stat().st_mode), 0o2750)
+
+    def test_br2_m01_same_device_mount(self):
+        with patch.object(restore_backup.guard, "mount_points", return_value={Path("/"), self.media}):
+            self.assertFalse(self.media.is_mount())
+            self.assertEqual(self.run_restore("--dry-run"), 2)
+            self.assertEqual(self.run_restore(), 2)
+        self.pg.assert_not_called()
+
+    def test_br2_m02_escaped_bind_and_nested_mount(self):
+        table = br"19 5 0:27 /src / rw - overlay overlay rw" + b"\n"
+        table += br"20 19 0:27 /src/a /a\040b/media/sub rw - overlay overlay rw" + b"\n"
+        with patch("builtins.open", return_value=io.BytesIO(table)):
+            with self.assertRaisesRegex(ValueError, "Mount"):
+                restore_backup.check_mounts(Path("/a b/media"))
+
+    def test_br2_m03_distinct_device_and_missing_mountinfo(self):
+        with patch.object(Path, "is_mount", return_value=True):
+            self.assertEqual(self.run_restore(), 2)
+        with patch.object(restore_backup.guard, "mount_points", side_effect=PermissionError()):
+            self.assertEqual(self.run_restore(), 2)
+        with patch("builtins.open", return_value=io.BytesIO(b"garbage\n")):
+            with self.assertRaises(ValueError):
+                restore_backup.guard.mount_points()
+        self.pg.assert_not_called()
+
+    def test_br2_m04_live_child_mount_unchanged(self):
+        parent = self.root.stat().st_ino
+        with patch.object(restore_backup.guard, "mount_points", return_value={Path("/"), self.root}):
+            self.assertEqual(self.run_restore(), 0)
+            self.assertTrue((self.media / "added").exists())
+            self.assertEqual(self.run_restore("--exact"), 0)
+            self.assertFalse((self.media / "added").exists())
+        self.assertEqual(self.root.stat().st_ino, parent)
+        for directory in self.root.glob(".media.restore-*"):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertTrue((directory / "previous" / "changed").exists())
+
+    def test_br2_m05_later_mount_blocks_whole_set(self):
+        private = self.root / "shop_private"
+        private.mkdir()
+        archive = self.dump.with_suffix(".shop_private.tar.gz")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(private, arcname=private.name)
+        with self.dump.with_suffix(".sha256").open("a") as manifest:
+            manifest.write(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+        with (patch.dict(os.environ, RAVIX_RESTORE_PRIVATE=str(private)),
+              patch.object(restore_backup.guard, "mount_points", return_value={Path("/"), private})):
+            self.assertEqual(restore_backup.main(list(map(str, (self.dump, self.archive, archive)))), 2)
+        self.pg.assert_not_called()
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def test_br2_m06_post_commit_interlock_and_bound_resume(self):
+        guard = restore_backup.guard
+        with patch.dict(os.environ, RAVIX_RESTORE_STATE_DIR=str(self.backups)):
+            with guard.service_lock():
+                self.assertEqual(self.run_restore(), 2)
+                self.pg.assert_not_called()
+            with patch.object(restore_backup, "publish", side_effect=OSError("interruption")):
+                self.assertEqual(self.run_restore(), 2)
+            self.assertEqual(guard.load(self.backups)["phase"], "publishing")
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                with guard.service_lock():
+                    self.fail("web startup must be refused")
+            self.assertEqual(self.run_restore("--exact", "--resume"), 2)
+            self.assertEqual(self.run_restore("--retry-database"), 2)
+            with patch.dict(os.environ, PGDATABASE="wrong"):
+                self.assertEqual(self.run_restore("--resume"), 2)
+            self.assertEqual(self.run_restore("--resume"), 0)
+            self.assertFalse(guard.pending(self.backups))
+            self.assertEqual(sum("--single-transaction" in c.args[0] for c in self.pg.call_args_list), 1)
+
+    def test_br2_m07_migrate_once_and_keep_original(self):
+        from deploy.media_layout import initialize
+
+        self.media.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "Legacy media"):
+            initialize(self.media)
+        live = initialize(self.media, migrate=True)
+        self.assertEqual(live.name, "media")
+        self.assertEqual((live / "changed").read_bytes(), b"after backup")
+        (live / "changed").write_bytes(b"new")
+        self.assertEqual(initialize(self.media, migrate=True), live)
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+        self.assertEqual((live / "changed").read_bytes(), b"new")
+
+    def test_br_c01_database_only_leaves_media_unchanged(self):
+        before = restore_backup.tree_hash(self.media)
+        self.assertEqual(restore_backup.main([str(self.dump)]), 0)
+        self.assertEqual(restore_backup.tree_hash(self.media), before)
+        self.assertEqual(self.pg.call_count, 2)
+
+    def test_transient_publication_failure_auto_recovers(self):
+        import errno
+        original = restore_backup.move_entry
+        interrupted = False
+
+        def move(*args):
+            nonlocal interrupted
+            original(*args)
+            if not interrupted:
+                interrupted = True
+                raise InterruptedError(errno.EINTR, "synthetic interruption")
+
+        with patch.object(restore_backup, "move_entry", side_effect=move):
+            self.assertEqual(self.run_restore(), 0)
+        self.assertTrue(interrupted)
+        self.assertEqual(self.pg.call_count, 2)
+        self.assertEqual((self.media / "changed").read_bytes(), b"from backup")
+
+    def test_empty_volume_and_reserved_name_collision(self):
+        from deploy.media_layout import initialize
+
+        empty = self.root / "volume"
+        empty.mkdir(mode=0o755)
+        self.assertEqual(initialize(empty), empty / ".ravix-live" / "media")
+        self.media.chmod(0o755)
+        (self.media / ".ravix-live").symlink_to(empty / ".ravix-live")
+        with self.assertRaises(ValueError):
+            initialize(self.media, migrate=True)
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+
+    def test_uncertain_commit_tampered_staging_blocks_replay(self):
+        self.pg.side_effect = [None, subprocess.CalledProcessError(1, "pg_restore"), None]
+        self.assertEqual(self.run_restore(), 2)
+        recovery, = self.root.glob(".media.restore-*")
+        (recovery / "next" / "changed").write_bytes(b"unexpected")
+        self.assertEqual(self.run_restore("--retry-database"), 2)
+        self.assertEqual(sum("--single-transaction" in c.args[0] for c in self.pg.call_args_list), 1)
+        self.assertEqual((self.media / "changed").read_bytes(), b"after backup")
+        self.assertTrue(restore_backup.guard.pending(self.backups))
+
+    def test_corrupt_state_keeps_web_and_restore_closed(self):
+        guard = restore_backup.guard
+        with patch.dict(os.environ, RAVIX_RESTORE_STATE_DIR=str(self.backups)):
+            marker = self.backups / guard.ACTIVE
+            marker.write_bytes(b"{")
+            marker.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                with guard.service_lock():
+                    self.fail("pending state must block service startup")
+            self.assertEqual(self.run_restore("--resume"), 2)
+            self.assertTrue(guard.pending(self.backups))
+            self.assertEqual(self.pg.call_count, 1)
+            self.assertIn("--list", self.pg.call_args.args[0])

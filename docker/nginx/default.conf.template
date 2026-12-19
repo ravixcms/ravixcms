@@ -27,7 +27,8 @@ server {
 
     # فایل‌های آپلودشده (volume مشترک با برنامه، فقط‌خواندنی)؛ هرگز اجرا نمی‌شوند و CSP بسته دارند
     location /media/ {
-        alias /srv/media/;
+        alias /srv/media/.ravix-live/media/;
+        disable_symlinks on;
         expires 30d;
         add_header Cache-Control "public";
         add_header X-Content-Type-Options nosniff;

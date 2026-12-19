@@ -17,6 +17,14 @@ KEEP_COUNT="${KEEP_COUNT:-7}"   # تعداد پشتیبانِ کامل که نگ
 case "$KEEP_COUNT" in ''|*[!0-9]*|0) echo "KEEP_COUNT باید عدد صحیح ≥ 1 باشد (مقدار: $KEEP_COUNT)" >&2; exit 1;; esac
 umask 077
 mkdir -p "$BACKUP_DIR"
+STATE="$(python3 "$HERE/restore_guard.py" --state-root)"
+if [ -n "$STATE" ]; then
+  exec 9<"$STATE"
+  python3 "$HERE/restore_guard.py" --backup
+  if [ "$HERE" = /app/deploy ]; then
+    python3 "$HERE/media_layout.py" --check
+  fi
+fi
 . "$HERE/_pgenv.sh"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$BACKUP_DIR/ravix-$STAMP"

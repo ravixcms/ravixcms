@@ -30,7 +30,7 @@ RUN apt-get update \
 # کد فقط‌خواندنی برای کاربر برنامه (مالک root)؛ تنها /data و /backups قابل‌نوشتن‌اند.
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /app /app
-RUN ln -s /data/media /app/media && chmod +x /app/docker/*.sh /app/deploy/*.sh
+RUN ln -s /data/media/.ravix-live/media /app/media && chmod +x /app/docker/*.sh /app/deploy/*.sh
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     DJANGO_SETTINGS_MODULE=config.settings.production \
@@ -45,7 +45,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     RAVIX_REGISTRY_STORAGE=/data/registry_packages \
     RAVIX_UPDATE_WORK_DIR=/data/update_work \
     RAVIX_CACHE_DIR=/data/cache \
-    MEDIA_DIR=/data/media BACKUP_DIR=/backups
+    MEDIA_DIR=/data/media/.ravix-live/media BACKUP_DIR=/backups
 WORKDIR /app
 USER ravix
 EXPOSE 8000

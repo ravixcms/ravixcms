@@ -16,6 +16,12 @@ import tarfile
 from tempfile import TemporaryDirectory, mkdtemp
 
 
+if __package__:
+    from . import restore_guard as guard
+else:
+    import restore_guard as guard
+
+
 RESTORE_LOCK_ADDRESS = "\0ravix-postgres-restore-v1"
 
 ROOTS = {
@@ -51,7 +57,8 @@ def managed_target(raw, expected, protected, exact):
             or any(target.is_relative_to(Path(p)) for p in ("/etc", "/proc", "/sys", "/dev"))
             or any(p.is_relative_to(target) or target.is_relative_to(p) for p in protected)):
         raise ValueError(f"Protected restore target: {target}")
-    if target.exists() and (not target.is_dir() or target.is_mount()):
+    check_mounts(target)
+    if target.exists() and not target.is_dir():
         raise ValueError(f"Managed root is not a replaceable directory: {target}")
     if exact and (target.name != expected or not target.parent.is_dir()):
         raise ValueError(f"Exact restore requires an existing parent and a {expected!r} directory: {target}")
@@ -92,7 +99,11 @@ def verified_files(dump, archives, scratch):
 def validate_tree(root, *, exact):
     if not root.exists():
         return
-    for current, dirs, files in os.walk(root, followlinks=False):
+
+    def fail(error):
+        raise error
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=fail):
         for name in dirs + files:
             entry = Path(current) / name
             metadata = entry.lstat()
@@ -304,15 +315,233 @@ def restore_lock():
         yield lock.fileno()
 
 
+def check_mounts(target):
+    if target.is_mount() or any(m.is_relative_to(target) for m in guard.mount_points()):
+        raise ValueError(f"Mount inside or at restore target {target}. Restore a dedicated child instead.")
+
+
+def workspace(target, kind, state):
+    # Only Installer-managed data roots qualify for in-place content publication.
+    for site in ("ravix", "ravin"):
+        base = Path("/srv", site)
+        if target == base / ROOTS[kind][1]:
+            local = base / ".ravix-recovery"
+            area = local if os.path.lexists(local) else state
+            if guard.trusted_directory(area).st_mode & 0o077:
+                raise ValueError(f"VPS recovery requires a private directory: {area}")
+            mounts = guard.mount_points()
+
+            def enclosing(path):
+                return max((m for m in mounts if path.is_relative_to(m)), key=lambda m: len(m.parts))
+
+            if enclosing(target) != enclosing(area):
+                raise ValueError(f"Provision {local} on the data filesystem before restoring.")
+            return area, True
+    return target.parent, False
+
+
+def check_permissions(target, area, fixed, policy):
+    if area.stat().st_mode & 0o022:
+        raise ValueError(f"Untrusted publication directory: {area}")
+    for path in (area, target) if fixed else (area,):
+        if not os.access(path, os.W_OK | os.X_OK, effective_ids=True):
+            raise ValueError(f"Restore cannot write {path}. Keep the application parent protected.")
+    uid = os.geteuid()
+    groups = {*os.getgroups(), os.getegid()}
+    if uid and any(owner != uid or group not in groups for owner, group, *_ in policy.values()):
+        raise ValueError(f"Cannot preserve owner/group at {target}. Check the offline account's data groups.")
+
+
+def tree_hash(root, *, flush=False):
+    """Include relative paths, types, ownership, permissions, both ACLs and content."""
+    validate_tree(root, exact=False)
+    _, policy = snapshot_policy(root)
+    digest = hashlib.sha256()
+    for relative, attributes in sorted(policy.items()):
+        with open_entry(root / relative) as fd:
+            value = "directory"
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                content = hashlib.sha256()
+                for block in iter(lambda: os.read(fd, 1024 * 1024), b""):
+                    content.update(block)
+                value = content.hexdigest()
+            digest.update(ascii((str(relative), attributes, value)).encode("ascii") + b"\n")
+            if flush:
+                os.fsync(fd)
+    return digest.hexdigest()
+
+
+def inode(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError(f"Unsafe publication entry: {path}")
+    return info.st_ino
+
+
+def inventory(root):
+    return {entry.name: inode(entry) for entry in root.iterdir()}
+
+
+def move_entry(source, destination):
+    if inode(destination) is not None:
+        raise ValueError(f"Publication destination occupied: {destination}")
+    source.rename(destination)
+    guard.sync_dir(destination.parent)
+    guard.sync_dir(source.parent)
+
+
+def recovery_folder(item, target, area):
+    folder = item["folder"]
+    if not re.fullmatch(rf"\.{re.escape(target.name)}\.restore-[a-zA-Z0-9_-]+", folder):
+        raise ValueError("Invalid recovery folder name")
+    path = area / folder
+    if inode(path) != item["recovery"] or guard.trusted_directory(path).st_mode & 0o077:
+        raise ValueError("Changed recovery folder")
+    check_mounts(path)
+    return path
+
+
+def publish_contents(target, recovery, item):
+    previous, replacement = recovery / "previous", recovery / "next"
+    for path, key in ((target, "original"), (previous, "previous"), (replacement, "prepared")):
+        if inode(path) != item[key]:
+            raise ValueError(f"Changed recovery directory: {path}")
+    # Reconcile both sides of each rename, including a kill before the next journal write.
+    for source, dest, key in ((target, previous, "old"), (replacement, target, "new")):
+        for name, number in item[key].items():
+            if name in ("", ".", "..") or Path(name).name != name or not isinstance(number, int):
+                raise ValueError("Invalid recovery entry")
+            if inode(dest / name) == number:
+                continue
+            if inode(source / name) != number:
+                raise ValueError(f"Changed recovery entry: {source / name}")
+            move_entry(source / name, dest / name)
+    if inventory(previous) != item["old"] or inventory(target) != item["new"] or inventory(replacement):
+        raise ValueError("Unexpected entries after data publication")
+
+
+def publish(item, destination, expected):
+    target, area, fixed = destination
+    check_mounts(target)
+    recovery = recovery_folder(item, target, area)
+    previous, replacement = recovery / "previous", recovery / "next"
+    if fixed:
+        publish_contents(target, recovery, item)
+    else:
+        if inode(target) == item["original"]:
+            if (inode(replacement) != item["prepared"] or tree_hash(replacement) != item["after"]
+                    or tree_hash(target) != item["before"]):
+                raise ValueError("Tree changed before publication")
+            move_entry(target, previous)
+        if inode(previous) != item["original"]:
+            raise ValueError(f"Unexpected previous tree: {previous}")
+        if inode(target) is None:
+            if inode(replacement) != item["prepared"] or tree_hash(replacement) != item["after"]:
+                raise ValueError("Missing or changed prepared tree")
+            move_entry(replacement, target)
+        if inode(target) != item["prepared"] or inode(replacement) is not None:
+            raise ValueError(f"Unexpected restored directory: {target}")
+    try:
+        if expected is not None:
+            verify_policy(target, expected)
+        if tree_hash(target, flush=True) != item["after"] or tree_hash(previous, flush=True) != item["before"]:
+            raise ValueError(f"Recovery content or permissions changed: {target}")
+    except (OSError, ValueError):
+        if not fixed and inode(target) == item["prepared"]:
+            move_entry(target, replacement)
+        raise
+    guard.sync_dir(recovery)
+    guard.sync_dir(area)
+
+
+def binding(args, verified_dump, destinations):
+    def checksum(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    return {
+        "db": [os.environ.get(k, "") for k in ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER")],
+        "inputs": [[p.name, checksum(verified_dump.parent / p.name)] for p in (args.dump, *args.archives)],
+        "exact": args.exact,
+        "destinations": [[str(t), str(a), fixed] for t, a, fixed in destinations],
+    }
+
+
+def check_pending(item, target, area, fixed):
+    check_mounts(target)
+    if inode(target) != item["original"] or tree_hash(target) != item["before"]:
+        raise ValueError(f"Destination changed before database restore: {target}")
+    folder = recovery_folder(item, target, area)
+    previous, replacement = folder / "previous", folder / "next"
+    if inode(replacement) != item["prepared"] or tree_hash(replacement) != item["after"]:
+        raise ValueError("Pending recovery data changed")
+    if (inode(previous) != item.get("previous")
+            or (fixed and (inventory(previous) or inventory(target) != item["old"]
+                           or inventory(replacement) != item["new"]))):
+        raise ValueError("Recovery directories changed before database restore")
+    check_permissions(target, area, fixed, snapshot_policy(target)[1])
+
+
+def complete(state, record, destinations, lock_fds, verified_dump, policies):
+    if record["phase"] == "database-pending":
+        for item, destination in zip(record["items"], destinations, strict=True):
+            check_pending(item, *destination)
+        # From here until the second durable write, even a lost COMMIT response
+        # requires an explicit operator decision. Never infer rollback from exit status.
+        guard.save(state, record)
+        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--exit-on-error",
+                        "--single-transaction", "--dbname", os.environ["PGDATABASE"], str(verified_dump)],
+                       check=True, pass_fds=lock_fds)
+        record["phase"] = "publishing"
+        guard.save(state, record)
+    for item, destination in zip(record["items"], destinations, strict=True):
+        expected = policies.get(destination[0])
+        try:
+            publish(item, destination, expected)
+        except OSError as exc:
+            if exc.errno not in (errno.EINTR, errno.EAGAIN):
+                raise
+            publish(item, destination, expected)
+        item["verified"] = True
+        guard.save(state, record)
+    (state / guard.ACTIVE).unlink()
+    guard.sync_dir(state)
+    print("Restore complete. Verify database and files before restarting services.")
+
+
 def restore(args):
     with (nullcontext() if args.dry_run else restore_lock()) as lock_fd:
-        restore_locked(args, lock_fd)
+        state = guard.state_root(args.dump.absolute().parent)
+        with (nullcontext() if args.dry_run else guard.interlock(state, exclusive=True)) as shared_fd:
+            try:
+                restore_locked(args, (lock_fd, shared_fd), state)
+            finally:
+                if guard.pending(state):
+                    print(f"RECOVERY REQUIRED. Keep services stopped. See {state / guard.ACTIVE}. "
+                          "Use --resume after recorded commit or --retry-database for an uncertain outcome.",
+                          file=sys.stderr)
 
 
-def restore_locked(args, lock_fd):
+def restore_locked(args, lock_fds, state):
     dump = args.dump.absolute()
     protected = [Path(os.environ[name]).resolve() for name in PROTECTED_ENV if os.environ.get(name)]
-    protected.append(dump.parent.resolve())
+    protected.extend([dump.parent.resolve(), state.resolve()])
+    recovering = args.resume or args.retry_database
+    if recovering and args.dry_run:
+        raise ValueError("Preview cannot perform recovery")
+    guard.trusted_directory(state)
+    if not os.access(state, os.W_OK | os.X_OK, effective_ids=True):
+        raise ValueError(f"Recovery state directory is not writable: {state}")
+    if guard.pending(state) != recovering:
+        raise ValueError("Unfinished restore requires recovery" if not recovering else "No pending recovery")
+    if not args.dry_run and not os.environ.get("PGDATABASE"):
+        raise ValueError("A PostgreSQL DATABASE_URL is required.")
     with TemporaryDirectory(prefix="ravix-restore-") as tmp:
         scratch = Path(tmp)
         scratch_device, scratch_block, scratch_free = filesystem(scratch)
@@ -324,12 +553,19 @@ def restore_locked(args, lock_fd):
         scratch_device, scratch_block, scratch_free = filesystem(scratch)
         requirements = []
         plans = []
+        destinations = []
         for index, archive in enumerate(args.archives):
             kind = archive.name.removeprefix(dump.stem + ".").removesuffix(".tar.gz")
             env_name, default = ROOTS[kind]
             target = managed_target(os.environ["RAVIX_RESTORE_" + env_name], default, protected, args.exact)
-            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, *_ in plans):
+            if kind == "media" and guard.APP == Path("/app") and target != guard.LIVE:
+                raise ValueError("Use the migrated Docker media directory")
+            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, *_ in destinations):
                 raise ValueError(f"Overlapping managed roots: {target}")
+            area, fixed = workspace(target, kind, state)
+            destinations.append((target, area, fixed))
+            if recovering:
+                continue
             validate_tree(target, exact=args.exact)
             staged = scratch / str(index)
             source = scratch / archive.name
@@ -338,14 +574,15 @@ def restore_locked(args, lock_fd):
             if not target.is_dir():
                 raise ValueError(f"Restore requires a pre-created destination with trusted ownership and ACL: {target}")
             identity, policy = snapshot_policy(target)
-            device, block, free = filesystem(target.parent)
+            check_permissions(target, area, fixed, policy)
+            device, block, free = filesystem(area)
             replacement_bytes = (scratch_bytes if block == scratch_block
                                  else archive_allocation(source, target, block))
             # Overlay preserves untouched entries in the replacement, so its
             # estimate includes a second tree. The existing tree becomes previous.
             if not args.exact:
                 replacement_bytes += tree_allocation(target, block)
-            requirements.append((target.parent, device, free, replacement_bytes))
+            requirements.append((area, device, free, replacement_bytes))
             plans.append((target, staged, source, identity, policy))
 
         check_capacity(requirements)
@@ -361,14 +598,23 @@ def restore_locked(args, lock_fd):
         if args.dry_run:
             print("Preview complete. Database and live files are unchanged.")
             return
-        if not os.environ.get("PGDATABASE"):
-            raise ValueError("A PostgreSQL DATABASE_URL is required.")
+        inputs = binding(args, verified_dump, destinations)
+        if recovering:
+            record = guard.load(state)
+            phase = "database-pending" if args.retry_database else "publishing"
+            if (record.get("version") != 1 or record.get("phase") != phase
+                    or record.get("binding") != inputs or len(record["items"]) != len(destinations)):
+                raise ValueError("Recovery mode, database, target or inputs do not match the journal")
+        else:
+            record = {"version": 1, "binding": inputs, "phase": "database-pending", "items": []}
         if os.environ.get("RAVIX_RESTORE_YES") != "1" and input("Restore the database and files? (yes/no) ") != "yes":
             raise ValueError("Restore cancelled.")
 
-        replacements = []
-        for target, staged, _, identity, policy in plans:
-            recovery = Path(mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+        policies = {}
+        for index, (target, staged, _, identity, policy) in enumerate(plans):
+            _, area, fixed = destinations[index]
+            before = tree_hash(target)
+            recovery = Path(mkdtemp(prefix=f".{target.name}.restore-", dir=area))
             replacement = recovery / "next"
             print(f"Recovery directory for {target}: {recovery}", flush=True)
             if not args.exact:
@@ -377,37 +623,28 @@ def restore_locked(args, lock_fd):
             shutil.copytree(staged, replacement, symlinks=True, dirs_exist_ok=not args.exact)
             expected = apply_policy(replacement, policy)
             verify_policy(replacement, expected)
-            replacements.append((target, recovery, identity, expected))
-
-        for target, _, identity, _ in replacements:
-            if not os.path.samestat(identity, target.lstat()):
-                raise ValueError(f"Restore destination changed during preparation: {target}")
-
-        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--exit-on-error",
-                        "--single-transaction", "--dbname", os.environ["PGDATABASE"], str(verified_dump)],
-                       check=True, pass_fds=(lock_fd,))
-        for target, recovery, identity, expected in replacements:
-            if not os.path.samestat(identity, target.lstat()):
-                raise ValueError(f"Restore destination changed before publication: {target}")
-            replacement = recovery / "next"
-            prepared = replacement.lstat()
-            target.rename(recovery / "previous")
-            replacement.rename(target)
-            try:
-                if not os.path.samestat(prepared, target.lstat()):
-                    raise ValueError(f"Unexpected restored directory: {target}")
-                verify_policy(target, expected)
-            except (OSError, ValueError):
-                if os.path.samestat(prepared, target.lstat()):
-                    target.rename(replacement)
-                raise
-        print("Restore complete. Verify database and files before restarting services.")
+            policies[target] = expected
+            item = {"original": identity.st_ino, "folder": recovery.name, "recovery": inode(recovery),
+                    "prepared": inode(replacement), "before": before, "after": tree_hash(replacement, flush=True)}
+            if fixed:
+                previous = recovery / "previous"
+                previous.mkdir()
+                apply_policy(previous, policy)
+                guard.sync_dir(previous)
+                item.update(previous=inode(previous), old=inventory(target), new=inventory(replacement))
+            guard.sync_dir(recovery)
+            guard.sync_dir(area)
+            record["items"].append(item)
+        complete(state, record, destinations, lock_fds, verified_dump, policies)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exact", action="store_true", help="replace selected trees and retain their prior copies")
     parser.add_argument("--dry-run", action="store_true", help="validate without writing the database or live trees")
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--resume", action="store_true", help="finish publication after confirmed database commit")
+    retry.add_argument("--retry-database", action="store_true", help="reapply the same dump after uncertain commit")
     parser.add_argument("dump", type=Path)
     parser.add_argument("archives", type=Path, nargs="*")
     try:

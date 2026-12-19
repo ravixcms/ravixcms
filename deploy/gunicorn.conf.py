@@ -93,4 +93,9 @@ forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
 
 
 def on_starting(server):
+    from deploy.restore_guard import service_lock
+
+    # Held for the lifetime of the master, including worker reloads.
+    server.ravix_restore_guard = service_lock()
+    server.ravix_restore_guard.__enter__()
     server.log.info("Ravix: %s workers × %s threads (CPUs: %s, memory: %s MiB)", workers, threads, cpu_count(), memory_mb() or "unknown")

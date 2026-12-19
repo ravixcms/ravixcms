@@ -29,17 +29,19 @@ PY
 
 case "${1:-web}" in
   web)
+    python /app/deploy/media_layout.py
     wait_for_db
-    if [ "${RAVIX_AUTO_MIGRATE:-1}" = "1" ]; then python manage.py migrate --noinput; fi
+    if [ "${RAVIX_AUTO_MIGRATE:-1}" = "1" ]; then python /app/deploy/restore_guard.py python manage.py migrate --noinput; fi
     exec gunicorn config.wsgi:application -c deploy/gunicorn.conf.py
     ;;
   backup)
+    python /app/deploy/restore_guard.py
     wait_for_db
     exec /app/docker/backup-loop.sh
     ;;
   manage)
     shift
-    exec python manage.py "$@"
+    exec python /app/deploy/restore_guard.py python manage.py "$@"
     ;;
   *)
     exec "$@"

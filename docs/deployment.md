@@ -144,16 +144,17 @@ sudo certbot renew --dry-run          # تمدید خودکار
 **عمداً پشتیبان گرفته نمی‌شود:** `/etc/ravix/ravix.env`، `DJANGO_SECRET_KEY` و `RAVIX_SECRETS_KEY` (کلید رمزنگاری اسرار ذخیره‌شده). این‌ها را جداگانه و امن (مثلاً مدیر رمز) نگه دارید؛ **بدون `RAVIX_SECRETS_KEY` اسرار رمزشده در دیتابیس (مثل اطلاعات درگاه) پس از بازیابی خوانده نمی‌شوند.**
 **پشتیبان را روی ماشین دیگر کپی کنید** (rsync/اسکریپت آف‌سایت)؛ پشتیبان روی همان سرور در برابر خرابی سرور بی‌فایده است.
 
-**بازیابی:**
+**بازیابی آفلاین**
+
+ابتدا [رویهٔ توقف سرویس‌ها، حفظ نسخهٔ قبلی و رفع وقفه](restore-recovery.md) را بخوانید. فرمان زیر پیش‌نمایش است.
+
 ```bash
-sudo systemctl stop ravix
-cd /var/backups/ravix
-sudo -u ravix /srv/ravix/app/deploy/restore.sh ravix-STAMP.dump ravix-STAMP.media.tar.gz ravix-STAMP.shop_private.tar.gz
-# ابتدا sha256 بررسی می‌شود (ناهمخوانی = خروج با کد ۲ و بدون هیچ تغییری)، سپس تأیید تایپی می‌گیرد
-# (غیرتعاملی: RAVIX_RESTORE_YES=1). دیتابیس با pg_restore --clean --single-transaction جایگزین می‌شود.
-sudo -u ravix /srv/ravix/app/deploy/manage.sh migrate
-sudo systemctl start ravix
+B=/var/backups/ravix/ravix-YYYYMMDD-HHMMSS
+sudo runuser -u ravix -g ravix -G www-data -- /srv/ravix/app/deploy/restore.sh --dry-run "$B.dump" "$B.media.tar.gz" "$B.shop_private.tar.gz"
 ```
+
+برای اجرای واقعی بعد از توقف نویسنده‌ها و بررسی مجوزها، همان فرمان را بدون `--dry-run` اجرا کنید. پیش از راه‌اندازی، هماهنگی پایگاه داده و فایل‌ها را بررسی کنید.
+
 **هر ماه یک بار بازیابی را روی یک سرور/دیتابیس آزمایشی تمرین کنید**؛ پشتیبانِ بازیابی‌نشده تضمین نیست.
 آزمون واقعی این چرخه (ساخت دادهٔ نمونه ← پشتیبان ← حذف کامل دیتابیس و فایل‌ها ← رد پشتیبان دست‌کاری‌شده ← بازیابی ← مقایسهٔ `dumpdata` و هش فایل‌ها ← ورود با رمز قبلی):
 ```bash
