@@ -91,7 +91,7 @@ while [ $# -gt 0 ]; do
     --no-nginx) NGINX=0; SSL=0; shift;;
     --no-systemd) SYSTEMD=no; shift;;
     --source) SRC="$(cd "${2:?}" && pwd)"; shift 2;;
-    --serve-updates) UPDATES_DIR="${2:?}"; UPDATES_DIR="${UPDATES_DIR%/}"; shift 2;;
+    --serve-updates) UPDATES_DIR="${2:?}"; UPDATES_DIR="${UPDATES_DIR%/}"; [ -n "$UPDATES_DIR" ] || exit 2; shift 2;;
     --lang) shift 2;;
     -y|--yes) ASSUME_YES=1; shift;;
     --check-only) CHECK_ONLY=1; shift;;
@@ -189,8 +189,77 @@ nginx_enable_http2() {  # nginx_enable_http2 FILE VERSION: turns HTTP/2 on in ev
     sed -i -E '/^[[:space:]]*listen[[:space:]]+[^;#]*443[^;#]*[[:space:]]ssl/{/http2/!s/\bssl\b/ssl http2/}' "$f"
   fi
 }
-nginx_safe_prefix() { [[ "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/$ ]]; }   # a URL prefix that is safe to put into an nginx location (ends with /)
-nginx_safe_dir() { [[ "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$ ]]; }   # an absolute folder that is safe to put into an nginx alias
+nginx_safe_prefix() { [[ "$1" != */./* && "$1" != */../* && "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/$ ]]; }   # a URL prefix that is safe to put into an nginx location (ends with /)
+nginx_safe_dir() {
+  # Only the two Installer-owned leaves may be created or have metadata changed.
+  # The alternate private alias is for an existing, separately managed site.
+  /usr/bin/python3 -I -B - "$1" "$2" "${3:-check}" <<'PYDIR'
+import grp
+import os
+import pwd
+import sys
+
+raw, role, action = sys.argv[1:]
+leaf = {"updates": "updates", "plugin": "plugin_data"}.get(role)
+if not leaf or action not in ("check", "prepare"):
+    sys.exit(1)
+anchor = "/srv"
+if role == "plugin" and action == "check" and raw == "/data/ravix/plugin_data":
+    anchor = "/data"
+if raw != anchor + "/ravix/" + leaf:
+    sys.exit(1)
+
+flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+def mount(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        return next(line.split()[1] for line in info if line.startswith("mnt_id:"))
+
+def uid_for(name):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+try:
+    fd = os.open(anchor, flags)
+    root = os.fstat(fd)
+    if root.st_uid != 0 or root.st_mode & 0o022:
+        sys.exit(1)
+    parent = os.open("ravix", flags, dir_fd=fd)
+    info = os.fstat(parent)
+    if info.st_uid not in (0, uid_for("ravix-deploy")) or info.st_mode & 0o022:
+        sys.exit(1)
+    if action == "prepare":
+        if os.geteuid() != 0:
+            sys.exit(1)
+        try:
+            os.mkdir(leaf, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    child = os.open(leaf, flags, dir_fd=parent)
+except FileNotFoundError:
+    # A missing component is normal on a fresh install, only during preflight.
+    sys.exit(0 if action == "check" else 1)
+except OSError:
+    sys.exit(1)
+
+uid = uid_for("ravix")
+info = os.fstat(child)
+if info.st_uid not in (0, uid) or mount(child) != mount(parent):
+    sys.exit(1)
+if action == "prepare":
+    gid = grp.getgrnam("www-data" if role == "updates" else "ravix").gr_gid
+    mode = 0o2750 if role == "updates" else 0o750
+    if uid is None:
+        sys.exit(1)
+    os.fchown(child, uid, gid)
+    os.fchmod(child, mode)
+    result = os.fstat(child)
+    if (result.st_uid, result.st_gid, result.st_mode & 0o7777) != (uid, gid, mode):
+        sys.exit(1)
+PYDIR
+}
 nginx_plugin_location_exists() {  # nginx_plugin_location_exists FILE PREFIX: 0 = FILE already has "location PREFIX {" (also "location ^~ PREFIX {")
   local esc
   esc="$(printf '%s' "$2" | sed 's/[][\.*^$/]/\\&/g')"
@@ -199,7 +268,7 @@ nginx_plugin_location_exists() {  # nginx_plugin_location_exists FILE PREFIX: 0 
 nginx_updates_location_exists() { nginx_plugin_location_exists "$1" /updates/v1/; }   # 0 = FILE already has "location /updates/v1/ {"
 nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only /updates/v1/ location (the signed update files in DIR) before "location / {". 0 = added, 1 = nothing to do
   local f="$1" dir="${2%/}" tmp
-  nginx_safe_dir "$dir" || return 1
+  nginx_safe_dir "$dir" updates || return 1
   nginx_updates_location_exists "$f" && return 1
   grep -qE '^[[:space:]]*location[[:space:]]+/[[:space:]]*\{' "$f" || return 1
   tmp="$(mktemp)"
@@ -207,6 +276,7 @@ nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only 
       print ind "# Official update files (signed packages, index.json and its signature): public, read-only, plain files."
       print ind "location /updates/v1/ {"
       print ind "    alias " dir "/;"
+      print ind "    disable_symlinks on;"
       print ind "    autoindex off;"
       print ind "    default_type application/octet-stream;"
       print ind "    types { application/json json; application/zip zip; text/plain sig; }"
@@ -218,12 +288,12 @@ nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only 
 }
 nginx_render_plugin_files() {  # nginx_render_plugin_files FILE PREFIX DIR: makes the template's /_plugin_files/ block use the real prefix and folder
   local f="$1" prefix="$2" dir="${3%/}"
-  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" || return 1
+  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" plugin || return 1
   sed -i -E "s|^([[:space:]]*location[[:space:]]+)/_plugin_files/([[:space:]]*\{)|\1${prefix}\2|; s|^([[:space:]]*alias[[:space:]]+)/srv/ravix/plugin_data/;|\1${dir}/;|" "$f"
 }
 nginx_add_plugin_files() {  # nginx_add_plugin_files FILE PREFIX DIR: adds the internal plugin-files location before "location / {". 0 = added, 1 = nothing to do
   local f="$1" prefix="$2" dir="${3%/}" tmp
-  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" || return 1
+  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" plugin || return 1
   nginx_plugin_location_exists "$f" "$prefix" && return 1
   grep -qE '^[[:space:]]*location[[:space:]]+/[[:space:]]*\{' "$f" || return 1
   tmp="$(mktemp)"
@@ -232,6 +302,7 @@ nginx_add_plugin_files() {  # nginx_add_plugin_files FILE PREFIX DIR: adds the i
       print ind "location " prefix " {"
       print ind "    internal;"
       print ind "    alias " dir "/;"
+      print ind "    disable_symlinks on;"
       print ind "    add_header X-Content-Type-Options nosniff;"
       print ind "    add_header Content-Security-Policy \"default-src '"'"'none'"'"'; sandbox\";"
       print ind "}" }
@@ -262,6 +333,10 @@ VPS_PROFILE="$(/usr/bin/python3 -I -B "$HERE/deploy/vps_preflight.py" --applicat
 ok "VPS test profile: %s" "$VPS_PROFILE"
 [ "$CHECK_ONLY" = 0 ] || exit 0
 [ "$(id -u)" = 0 ] || die "Run as root: sudo ./install.sh"
+nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data"
+if [ -n "$UPDATES_DIR" ]; then
+  nginx_safe_dir "$UPDATES_DIR" updates || die "--serve-updates requires a safe /srv/ravix/updates directory."
+fi
 if [ "$DRY_RUN" = 0 ]; then mkdir -p "$(dirname "$LOG_FILE")"; exec > >(tee -a "$LOG_FILE") 2>&1; fi
 . /etc/os-release
 ok "Code: %s" "$SRC"
@@ -275,7 +350,6 @@ else
 fi
 if [ -n "$UPDATES_DIR" ]; then
   [ "$NGINX" = 1 ] || die "--serve-updates needs nginx (do not combine it with --no-nginx)."
-  nginx_safe_dir "$UPDATES_DIR" || die "--serve-updates needs a plain absolute folder such as /srv/ravix/updates."
   case "$UPDATES_DIR/" in "$APP_DIR"/*) die "--serve-updates must not be inside %s: the code folder is replaced on every update." "$APP_DIR";; esac
 fi
 if [ "$SSL" = 1 ]; then ask LE_EMAIL "Email for Let's Encrypt (empty = no email):"; fi
@@ -360,20 +434,23 @@ need_dirs=0; for d in "${DIRS[@]}"; do [ -d "$BASE/$d" ] || need_dirs=1; done
 [ -d "$ENV_DIR" ] && [ -d "$BACKUP_DIR" ] && [ -d "$CACHE_DIR" ] || need_dirs=1
 if [ "$need_dirs" = 1 ]; then
   confirm "Create the folders under %s, %s and %s?" "$BASE" "$ENV_DIR" "$BACKUP_DIR" || die "The folders are required."
-  for d in "${DIRS[@]}"; do run mkdir -p "$BASE/$d"; done
+  for d in "${DIRS[@]}"; do [ "$d" = plugin_data ] || run mkdir -p "$BASE/$d"; done
   run mkdir -p "$ENV_DIR" "$BACKUP_DIR" "$CACHE_DIR"
 else ok "The folders exist"
 fi
 if [ "$DRY_RUN" = 0 ]; then
   chown "$DEPLOY_USER:$APP_USER" "$BASE"; chmod 750 "$BASE"
   chown "$APP_USER:www-data" "$BASE/media"; chmod 2750 "$BASE/media"
-  for d in shop_private plugin_data plugins_installed themes_installed registry_packages; do chown "$APP_USER:$APP_USER" "$BASE/$d"; chmod 750 "$BASE/$d"; done
+  nginx_safe_dir "$BASE/plugin_data" plugin prepare || die "Cannot safely prepare directory: %s" "$BASE/plugin_data"
+  for d in shop_private plugins_installed themes_installed registry_packages; do chown "$APP_USER:$APP_USER" "$BASE/$d"; chmod 750 "$BASE/$d"; done
   for d in update_work update_backups; do chown "$DEPLOY_USER:$APP_USER" "$BASE/$d"; chmod 2750 "$BASE/$d"; done   # the executor writes; the web user may read
   chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR"; chmod 2750 "$JOBS_DIR"
   chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR/queue"; chmod 2770 "$JOBS_DIR/queue"
   chown "$APP_USER:$APP_USER" "$BASE/plugin_backups"; chmod 700 "$BASE/plugin_backups"
   chown "$APP_USER:$APP_USER" "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  if [ -n "$UPDATES_DIR" ]; then mkdir -p "$UPDATES_DIR"; chown "$APP_USER:www-data" "$UPDATES_DIR"; chmod 2750 "$UPDATES_DIR"; fi   # the release plugin writes here; nginx (www-data) reads
+  if [ -n "$UPDATES_DIR" ]; then
+    nginx_safe_dir "$UPDATES_DIR" updates prepare || die "Cannot safely prepare directory: %s" "$UPDATES_DIR"
+  fi
   chown "$APP_USER:www-data" "$CACHE_DIR"; chmod 750 "$CACHE_DIR"
   chown root:"$APP_USER" "$ENV_DIR"; chmod 750 "$ENV_DIR"
 fi

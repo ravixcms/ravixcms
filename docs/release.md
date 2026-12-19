@@ -165,7 +165,7 @@ python manage.py ravix_release core --out dist/ --no-sign --python '>=3.11' --mi
 ```bash
 sudo ./install.sh --serve-updates /srv/ravix/updates
 ```
-`install.sh` پوشه را می‌سازد (مالک `ravix:www-data`، مجوز ۲۷۵۰)، `RAVIX_UPDATES_PUBLISH_DIR` را در `ravix.env` می‌گذارد و بلاک `location /updates/v1/` (فقط‌خواندنی، بدون فهرست پوشه) را **قبل از `location /`** اضافه می‌کند؛ روی فایلی که certbot تغییر داده هم با پشتیبان `.bak`، `nginx -t` و بازگشت خودکار. اجرای دوباره چیزی را تکرار نمی‌کند. پوشه نباید داخل `/srv/ravix/app` باشد. `ravix_preflight` وجود بلاک و قابل‌نوشتن بودن پوشه را می‌سنجد. سپس `dist/` امضاشده را در آن پوشه بگذارید (دستی با `rsync` یا افزونهٔ ناشر):
+`install.sh` پوشه را می‌سازد (مالک `ravix:www-data`، مجوز ۲۷۵۰)، `RAVIX_UPDATES_PUBLISH_DIR` را در `ravix.env` می‌گذارد و بلاک `location /updates/v1/` (فقط‌خواندنی، بدون فهرست پوشه) را **قبل از `location /`** اضافه می‌کند؛ روی فایلی که certbot تغییر داده هم با پشتیبان `.bak`، `nginx -t` و بازگشت خودکار. اجرای دوباره چیزی را تکرار نمی‌کند. نصاب فقط خود پوشهٔ `/srv/ravix/updates` را آماده می‌کند. مسیر دلخواه، پیوند نمادین، نقطهٔ اتصال روی پوشهٔ پایانی و اجزای `..` مجاز نیستند. `ravix_preflight` وجود بلاک و قابل‌نوشتن بودن پوشه را می‌سنجد. سپس `dist/` امضاشده را در آن پوشه بگذارید (دستی با `rsync` یا افزونهٔ ناشر):
 ```bash
 rsync -av --delete-after dist/ ravix-host:/srv/ravix/updates/
 ```

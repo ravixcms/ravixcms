@@ -130,7 +130,7 @@ nginx rejected the plugin-files location; the previous configuration was restore
 The plugin-files location is in place (or the site file has no location / yet)	بلاک فایل‌های افزونه سرجایش است (یا فایل سایت هنوز location / ندارد)
   --serve-updates DIR  publisher's site only: nginx serves the signed update files in DIR at /updates/v1/	  --serve-updates DIR  فقط سایت ناشر: nginx فایل‌های امضاشدهٔ به‌روزرسانی داخل DIR را در /updates/v1/ سرو می‌کند
 --serve-updates needs nginx (do not combine it with --no-nginx).	--serve-updates به nginx نیاز دارد (با --no-nginx ترکیب نکنید).
---serve-updates needs a plain absolute folder such as /srv/ravix/updates.	--serve-updates یک پوشهٔ ساده با مسیر مطلق می‌خواهد، مثل /srv/ravix/updates.
+--serve-updates requires a safe /srv/ravix/updates directory.	گزینهٔ --serve-updates به مسیر امن /srv/ravix/updates نیاز دارد.
 --serve-updates must not be inside %s: the code folder is replaced on every update.	--serve-updates نباید داخل %s باشد: پوشهٔ کد در هر به‌روزرسانی جایگزین می‌شود.
 Add the update-files location (/updates/v1/) to %s (a backup copy is kept)?	بلاک فایل‌های به‌روزرسانی (/updates/v1/) به %s اضافه شود؟ (یک نسخهٔ پشتیبان نگه داشته می‌شود)
 The update-files location was added	بلاک فایل‌های به‌روزرسانی اضافه شد
@@ -155,3 +155,5 @@ VPS preflight failed before installation.	پیش‌بررسی VPS پیش از ش
 VPS test profile: %s	پروفایل آزمایشی VPS: %s
 A Python 3.11–3.13 interpreter with matching venv and ensurepip is required.	مفسر Python نسخهٔ ۳٫۱۱ تا ۳٫۱۳ همراه با venv و ensurepip سازگار لازم است.
 The selected Python cannot seed virtualenvs. Install the matching venv package.	نسخهٔ انتخاب‌شدهٔ Python نمی‌تواند محیط مجازی را راه‌اندازی کند. بستهٔ venv سازگار با همان نسخه را نصب کنید.
+Unsafe plugin data directory: %s	مسیر دادهٔ افزونه امن نیست، %s
+Cannot safely prepare directory: %s	آماده‌سازی امن پوشه ممکن نیست، %s
