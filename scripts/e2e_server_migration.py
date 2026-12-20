@@ -32,7 +32,6 @@ APP = BASE / "app"
 ENV_FILE = Path("/etc/ravix/ravix.env")
 DIST = BASE / "e2e_dist"          # the "official source" of the test (a folder source; readable by the deploy user)
 SITE_FILE = Path("/etc/nginx/sites-available/ravix")
-FAILED: list[str] = []
 SEEN_KEYS: set[str] = set()
 
 
@@ -44,10 +43,10 @@ SYSTEM_ENV = {"PATH": SYSTEM_PATH.lstrip(":"), "HOME": "/root", "LANG": "C.UTF-8
 SYSTEM_ENV.update({k: os.environ[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "CURL_CA_BUNDLE") if k in os.environ})
 
 
-def install_sh(src: Path, *, check_rc=True):
+def install_sh(src: Path, *, check_rc=True, options=()):
     """The install.sh of a source folder, the way the owner runs it (system Python only, no -E leftovers)."""
     extra = ["--no-systemd", "--no-nginx"] if PARTIAL else []
-    return sh(["bash", str(src / "install.sh"), "--domain", DOMAIN, "--no-ssl", "--no-www", *extra, "--source", str(src), "-y"], timeout=2400, env=SYSTEM_ENV, check_rc=check_rc)
+    return sh(["bash", str(src / "install.sh"), "--domain", DOMAIN, "--no-ssl", "--no-www", *extra, *options, "--source", str(src), "-y"], timeout=2400, env=SYSTEM_ENV, check_rc=check_rc)
 
 
 ENV_LOADER = (ROOT / "deploy" / "_envfile.sh").read_text(encoding="utf-8")
@@ -74,7 +73,7 @@ def svc(fn, msg):
 def check(cond, msg):
     say(("  ✔ " if cond else "  ✘ ") + msg)
     if not cond:
-        FAILED.append(msg)
+        raise AssertionError(msg)
     return cond
 
 
@@ -143,7 +142,7 @@ def unit_running(name) -> bool:
 
 
 def psql(sql: str) -> str:
-    return sh(["runuser", "-u", "postgres", "--", "psql", "-At", "-d", "ravix", "-c", sql]).stdout.strip()
+    return sh(["runuser", "-u", "postgres", "--", "psql", "-X", "-v", "ON_ERROR_STOP=1", "-At", "-d", "ravix", "-c", sql]).stdout.strip()
 
 
 # ------------------------------------------------------------------------------------------------ data snapshot
@@ -152,31 +151,34 @@ VOLATILE = {"auth_permission", "django_content_type", "django_session", "django_
             "mcp_mcpconnection", "accounts_user"}  # last_login / last_used change when someone logs in or a token is used; checked separately below
 
 
-def snapshot() -> dict:
-    """{table: (columns, md5 of all rows)} for every table of the site's database, using only the columns given by the table itself."""
-    tables = [t for t in psql("select tablename from pg_tables where schemaname='public' order by 1").splitlines() if t]
-    snap = {}
-    for t in tables:
-        cols = psql(f"select string_agg(column_name, ',' order by column_name) from information_schema.columns where table_schema='public' and table_name='{t}'")
-        snap[t] = {"cols": cols.split(","), "count": int(psql(f'select count(*) from "{t}"'))}
-    return snap
-
-
-def table_hash(table: str, cols: list[str]) -> str:
-    sel = ", ".join(f'"{c}"' for c in cols)
-    return psql(f'select coalesce(md5(string_agg(r::text, \'|\' order by r::text)), \'-\') from (select {sel} from "{table}") r')
-
-
 def data_fingerprint(before: dict | None = None) -> dict:
-    snap = snapshot()
+    """Compare all original columns. Batch the queries in one consistent PostgreSQL snapshot."""
+    schema = json.loads(psql("""
+        select json_object_agg(t, cols) from (
+            select tablename as t, json_agg(column_name order by column_name) as cols
+            from pg_tables join information_schema.columns on table_name = tablename and table_schema = schemaname
+            where schemaname = 'public' group by tablename
+        ) as tables
+    """))
+    queries = []
     out = {}
-    for t, info in snap.items():
-        if t in VOLATILE:
+    for table, columns in sorted(schema.items()):
+        if table in VOLATILE:
             continue
-        cols = info["cols"]
-        if before and t in before:
-            cols = [c for c in before[t]["cols"] if c in cols]  # only the columns that existed before (a new migration adds columns)
-        out[t] = {"cols": cols, "count": info["count"], "hash": table_hash(t, cols)}
+        cols = before[table]["cols"] if before and table in before else columns
+        if not all(re.fullmatch(r"[a-zA-Z0-9_]+", n) for n in [table, *cols]):
+            raise ValueError("unexpected test schema identifier")
+        out[table] = {"cols": cols}
+        select = ", ".join(f'"{c}"' for c in cols)
+        queries.append(f"""select '{table}', count(*),
+            encode(sha256(convert_to(coalesce(json_agg(r order by r::text)::text, '[]'), 'UTF8')), 'hex')
+            from (select {select} from public."{table}") r""")
+    rows = psql(" UNION ALL ".join(queries)).splitlines()
+    for line in rows:
+        name, total, digest = line.split("|")
+        out[name].update(count=int(total), hash=digest)
+    if not out or len(rows) != len(out) or any("hash" not in row for row in out.values()):
+        raise RuntimeError("incomplete database fingerprint")
     return out
 
 
@@ -197,7 +199,7 @@ def check_additive(before: dict, label: str):
 
 
 def compare_data(before: dict, after: dict, label: str):
-    bad = [t for t in before if t not in after or before[t]["hash"] != table_hash(t, before[t]["cols"]) or before[t]["count"] != after[t]["count"]]
+    bad = [t for t in before if t not in after or before[t] != after[t]]
     check(not bad, f"{label}: every content table is identical to before ({len(before)} tables)" + (f" — differences: {bad[:6]}" if bad else ""))
 
 
@@ -257,21 +259,20 @@ def mcp_status() -> str:
 def seed_external(old_site_version: str):
     """A theme and a plugin that are NOT part of the repository (like the private theme and plugin a real site installs from its own ZIP files)."""
     theme = BASE / "themes_installed" / "e2e-theme"
-    shutil.copytree(ROOT / "themes/default", theme, ignore=shutil.ignore_patterns("__pycache__"))
+    sh(["rsync", "-a", "--chown=root:ravix", "--chmod=Du=rwx,Dg=rx,Do=,Fu=rwX,Fg=rX,Fo=",
+        "--exclude=__pycache__", str(ROOT / "themes/default") + "/", str(theme) + "/"])
     m = json.loads((theme / "theme.json").read_text())
     m.update(slug="e2e-theme", name="E2E theme", version="1.0.0")
     (theme / "theme.json").write_text(json.dumps(m))
     plug = BASE / "plugins_installed" / "e2e_plugin"
-    plug.mkdir(parents=True, exist_ok=True)
+    sh(["install", "-d", "-o", "root", "-g", "ravix", "-m", "2750", str(plug)])
     (plug / "plugin.json").write_text(json.dumps({"slug": "e2e_plugin", "name": "E2E plugin", "version": "1.0.0", "description": "outside the repo", "api_version": 1,
                                                     "ravix": ">=0.5.0,<2.0.0", "capabilities": {"e2e_plugin.use": "use"}, "settings": [], "admin_pages": [], "public_routes": []}))
     (plug / "__init__.py").write_text("")
     (plug / "views.py").write_text("")
     (BASE / "plugin_data").mkdir(exist_ok=True)
     (BASE / "plugin_data" / "keep.bin").write_bytes(b"plugin data that must survive")
-    for p in (theme, plug, BASE / "plugin_data" / "keep.bin"):
-        sh(["chown", "-R", "ravix:ravix" if "plugin_data" in str(p) else "root:ravix", str(p)])
-    sh(["chmod", "-R", "u=rwX,g=rX,o-rwx", str(theme), str(plug)])
+    sh(["chown", "ravix:ravix", str(BASE / "plugin_data" / "keep.bin")])
 
 
 def add_manual_nginx_block():
@@ -322,8 +323,6 @@ def build_release(tmp: Path, version: str, *, note_migration=False, boom=None, b
     env = {**os.environ, "DJANGO_SETTINGS_MODULE": "config.settings.development", "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("DATABASE_URL", None)
     sh([sys.executable, "manage.py", "ravix_release", "core", "--source", str(src), "--out", str(DIST), "--key-file", str(key)], env=env)
-    sh(["chown", "-R", "root:ravix", str(DIST)])
-    sh(["chmod", "-R", "u=rwX,g=rX,o-rwx", str(DIST)])
 
 
 def current_version() -> str:
@@ -404,11 +403,6 @@ def main():
         raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    if FAILED:
-        say(f"\n✘ {len(FAILED)} check(s) failed:")
-        for f in FAILED:
-            say("   - " + f)
-        sys.exit(1)
     if SKIPPED:
         say(f"\n{len(SKIPPED)} check(s) SKIPPED because there is no systemd here (they are NOT passed):")
         for f in SKIPPED:
@@ -428,64 +422,123 @@ def copy_source(tmp: Path, name: str) -> Path:
     return dst
 
 
-def nothing_changed(label: str, app_before: str, env_before: str, nginx_before: str, out: str):
-    """After an install that failed: the program code and the virtualenv are exactly as they were and the site still answers."""
-    check("NOTHING WAS CHANGED" in out or "put back" in out, f"{label}: the message tells the operator what state the server is in")
-    check(tree_hash(APP) == app_before, f"{label}: /srv/ravix/app is byte-identical to before")
-    venv = BASE / "venv"
-    check(venv.is_dir() and not venv.is_symlink(), f"{label}: the active virtualenv is still the old plain folder")
+def protected_state():
+    """Fingerprint active content, permissions and link targets, including the plain venv."""
+    paths = [APP, BASE / "venv", ENV_FILE, BASE / "media", BASE / "plugin_data",
+             BASE / "themes_installed", BASE / "plugins_installed", BASE / "shop_private"]
+    if not PARTIAL:
+        paths.append(Path("/etc/nginx"))
+    result = {}
+    for path in paths:
+        h = hashlib.sha256()
+        for entry in [path, *sorted(path.rglob("*"))]:
+            # A running timer may import modules in the old interpreter.
+            if "__pycache__" in entry.parts and (entry.name == "__pycache__" or entry.suffix == ".pyc"):
+                continue
+            s = entry.lstat()
+            h.update(repr((str(entry), s.st_mode, s.st_uid, s.st_gid, s.st_ino, s.st_dev)).encode())
+            if entry.is_symlink():
+                h.update(os.fsencode(os.readlink(entry)))
+            elif entry.is_file():
+                h.update(hashlib.sha256(entry.read_bytes()).digest())
+        result[path] = h.digest()
+    return result
+
+
+def nothing_changed(label, initial, data0, *, swapped):
+    now = protected_state()
+    check(now == initial, f"{label}: code, active venv, settings, nginx, media and external files unchanged"
+          + "".join(f" changed: {p}" for p in initial if now[p] != initial[p]))
+    check((BASE / "venv").is_dir() and not (BASE / "venv").is_symlink(), f"{label}: active venv is still the plain folder")
     check(not list(BASE.glob("venv.legacy-*")), f"{label}: the old virtualenv was not moved")
-    check(ENV_FILE.read_text() == env_before, f"{label}: ravix.env is unchanged")
-    check(read_site_file() == nginx_before, f"{label}: the nginx site is unchanged")
+    check(not list(BASE.glob(".install-lock.*")), f"{label}: no temporary lock remains")
+    check(data_fingerprint() == data0, f"{label}: original content, schema and row counts preserved")
+    if not swapped:
+        check(not list(BASE.glob("venv-*")), f"{label}: no incomplete versioned virtualenv remains")
     svc(lambda: unit_active("ravix.service") and healthy(), f"{label}: the site is still healthy")
     svc(lambda: mcp_status() == "200", f"{label}: the MCP token still works")
 
 
-def failed_installs(tmp: Path, before: dict, data0: dict):
-    """The new install.sh must be transactional: the Python environment is built first, and only a good one lets the code change."""
-    say("۲ب) install.sh that cannot finish must leave the server exactly as it was")
-    app_before, env_before, nginx_before = tree_hash(APP), ENV_FILE.read_text(), read_site_file()
-    sys_py = tuple(int(x) for x in sh(["/usr/bin/python3", "-c", "import sys; print(*sys.version_info[:2])"]).stdout.split())
-    say(f"   (system Python: {sys_py[0]}.{sys_py[1]})")
+def half_built_venv():
+    """Create a dedicated, incomplete environment without relying on a failed installer to provision it."""
+    ver = re.search(r'RAVIX_VERSION\s*=\s*"([0-9.]+)"', (ROOT / "apps" / "core" / "version.py").read_text()).group(1)
+    half = BASE / f"venv-{ver}"
+    if sh(["id", "ravix-deploy"], check_rc=False).returncode:
+        sh(["adduser", "--system", "--ingroup", "ravix", "--no-create-home", "--home", "/nonexistent",
+            "--shell", "/usr/sbin/nologin", "ravix-deploy"])
+    if half.is_symlink() or (BASE / "venv").resolve() == half:
+        raise RuntimeError("unsafe test virtualenv target")
+    if half.exists():
+        # Keep the environment of the rejected code separate from this fixture.
+        half.rename(BASE / f"venv-{ver}.rejected")
+    sh(["install", "-d", "-m", "750", "-o", "ravix-deploy", "-g", "ravix", str(half)])
+    sh(["runuser", "-u", "ravix-deploy", "--", "/usr/bin/python3", "-m", "venv", str(half)])
+    check((half / "bin/python").exists() and not (half / ".requirements.sha256").exists(), "isolated half-built virtualenv prepared")
 
-    # (a) a wrong hash: pip refuses the package, on every Python
+
+def failed_installs(tmp: Path, data0: dict):
+    say("۲ب) install.sh that cannot finish must preserve the live installation")
+    initial = protected_state()
+    sys_py = tuple(map(int, sh(["/usr/bin/python3", "-c", "import sys; print(*sys.version_info[:2])"]).stdout.split()))
+
+    if not PARTIAL:
+        leaf = str(BASE / "plugin_data")
+        sh(["mount", "--bind", leaf, leaf])
+        try:
+            mounted = install_sh(ROOT, check_rc=False)
+            check(mounted.returncode != 0 and "mount boundary at plugin_data" in mounted.stderr,
+                  "same-device bind over plugin_data refused before handover")
+        finally:
+            sh(["umount", leaf])
+    refused = install_sh(ROOT, check_rc=False, options=("--serve-updates", "/srv/ravix/updates"))
+    check(refused.returncode != 0 and "default directories for legacy migration" in refused.stderr,
+          "non-default legacy migration refused at preflight")
+    check(sh(["id", "ravix-deploy"], check_rc=False).returncode != 0, "preflight refusal did not provision a deploy account")
+    nothing_changed("preflight", initial, data0, swapped=False)
+
+    def reject(src, cause, *, expect_swap=False):
+        rejected = set(BASE.glob("app.failed-*"))
+        backups = set((BASE / "update_backups").glob("code-before-install-*.tar.gz"))
+        r = install_sh(src, check_rc=False)
+        out = r.stdout + r.stderr
+        say(f"--- {src.name} install.sh (exit {r.returncode})\n{out}--- end {src.name}")
+        check(r.returncode != 0 and cause(out), f"{src.name}: failed for the injected reason")
+        swapped = "The previous code was put back (the rejected code is in " in out
+        check(swapped == expect_swap, f"{src.name}: reached the expected installation phase")
+        failed = set(BASE.glob("app.failed-*")) - rejected
+        saved = set((BASE / "update_backups").glob("code-before-install-*.tar.gz")) - backups
+        if swapped:
+            check(len(failed) == len(saved) == 1, "one new code snapshot and one rejected tree")
+            check("e2e: broken settings" in (next(iter(failed)) / "config/settings/production.py").read_text(),
+                  "the rejected tree contains the broken code")
+            archive = next(iter(saved))
+            check(sh(["tar", "-xOzf", str(archive), "app/manage.py"]).stdout == (APP / "manage.py").read_text(),
+                  "the snapshot contains the previous application")
+        else:
+            check(not failed and not saved, f"{src.name}: no code replacement artifacts before the swap")
+            check("NOTHING WAS CHANGED" in out, f"{src.name}: operator told code and active environment were preserved")
+        nothing_changed(src.name, initial, data0, swapped=swapped)
+
     bad = copy_source(tmp, "bad-hash")
     lock = bad / "requirements.hashes.lock"
     lock.write_text(re.sub(r"^asgiref==[^\n]*\n(?:[ \t]+[^\n]*\n)*", lambda m: re.sub(r"[0-9a-f]{64}", "0" * 64, m.group(0)), lock.read_text(), count=1, flags=re.M))
-    r = install_sh(bad, check_rc=False)
-    check(r.returncode != 0, f"a lock file with a wrong hash makes install.sh fail (exit {r.returncode})")
-    nothing_changed("wrong hash", app_before, env_before, nginx_before, r.stdout + r.stderr)
-    check(not list(BASE.glob("venv-*")), "wrong hash: the half-built virtualenv was removed")
-
-    # (b) the owner's real failure: a dependency missing from the lock (typing-extensions, needed by psycopg on Python < 3.13)
+    reject(bad, lambda out: "asgiref" in out.lower() and "DO NOT MATCH THE HASHES" in out)
+    check(BASE.owner() == "ravix-deploy" and (BASE / "plugin_data").owner() == "ravix",
+          "the installer completed the verified handover before pip")
     if sys_py < (3, 13):
         miss = copy_source(tmp, "missing-dep")
         lock = miss / "requirements.hashes.lock"
         lock.write_text(re.sub(r"^typing-extensions==[^\n]*\n(?:[ \t]+[^\n]*\n)*", "", lock.read_text(), flags=re.M))
-        r = install_sh(miss, check_rc=False)
-        check(r.returncode != 0, f"a lock file without typing-extensions makes install.sh fail on Python {sys_py[0]}.{sys_py[1]} (exit {r.returncode})")
-        nothing_changed("missing dependency", app_before, env_before, nginx_before, r.stdout + r.stderr)
+        reject(miss, lambda out: "typing-extensions" in out.lower().replace("_", "-")
+               and ("--require-hashes mode" in out or "Hashes are required" in out))
     else:
-        say(f"   - SKIPPED: the missing-typing-extensions case only fails on Python < 3.13 (this system has {sys_py[0]}.{sys_py[1]})")
+        say("   - SKIPPED: missing typing-extensions requires system Python < 3.13")
 
-    # (c) the packages install, but the new code cannot start: the previous code is put back by install.sh itself
     broken = copy_source(tmp, "bad-code")
-    with (broken / "config" / "settings" / "production.py").open("a", encoding="utf-8") as f:
+    with (broken / "config/settings/production.py").open("a", encoding="utf-8") as f:
         f.write('\nraise RuntimeError("e2e: broken settings")\n')
-    r = install_sh(broken, check_rc=False)
-    check(r.returncode != 0, f"code that cannot start makes install.sh fail (exit {r.returncode})")
-    nothing_changed("broken code", app_before, env_before, nginx_before, r.stdout + r.stderr)
-    check(bool(list(BASE.glob("app.failed-*"))), "broken code: the rejected code was kept as app.failed-*")
-    check(bool(list((BASE / "update_backups").glob("code-before-install-*.tar.gz"))), "broken code: a copy of the previous code was saved before it was replaced")
-
-    # what is left now looks like the owner's server after his failed install: a half-built venv-<version>, app.failed-*, jobs, update_*, ravix-deploy
-    ver = re.search(r'RAVIX_VERSION\s*=\s*"([^"]+)"', (ROOT / "apps" / "core" / "version.py").read_text()).group(1)
-    half = BASE / f"venv-{ver}"
-    shutil.rmtree(half, ignore_errors=True)
-    sh(["runuser", "-u", "ravix-deploy", "--", "/usr/bin/python3", "-m", "venv", str(half)])
-    check((half / "bin" / "python").exists(), f"a half-built {half.name} is on the server (as after the owner's failed install)")
-    check(not list(BASE.glob(".install-lock.*")), "no temporary lock copy is left in /srv/ravix")
-    check(tree_hash(APP) == app_before, "the code is still the old one")
+    reject(broken, lambda out: "RuntimeError: e2e: broken settings" in out, expect_swap=True)
+    half_built_venv()
 
 
 def run(tmp: Path, args):
@@ -523,13 +576,19 @@ def run(tmp: Path, args):
     additive0 = additive_rows()
     say(f"   (snapshot: {len(data0)} tables, {sum(v['count'] for v in data0.values())} rows)")
 
-    failed_installs(tmp, before, data0)
+    failed_installs(tmp, data0)
 
     say("۳) the NEW install.sh over the old installation (the migration)")
     r = install_sh(ROOT)
     NEW_INSTALL["out"] = r.stdout + r.stderr
     check("unexpected token" not in NEW_INSTALL["out"], "install.sh reads a ravix.env whose value has spaces and < > without quotes (the owner's DEFAULT_FROM_EMAIL)")
     check(sh(["id", "ravix-deploy"], check_rc=False).returncode == 0, "the user ravix-deploy was created")
+    check(BASE.owner() == "ravix-deploy" and BASE.group() == "ravix" and BASE.stat().st_mode & 0o7777 == 0o750,
+          "only the deploy account can replace the active virtualenv")
+    check((BASE / "plugin_data").owner() == "ravix" and (BASE / "plugin_data").stat().st_mode & 0o7777 == 0o750,
+          "plugin_data kept its original ownership and mode")
+    check((APP / "plugins").owner() == "root" and (APP / "plugins").group() == "ravix"
+          and (APP / "plugins").stat().st_mode & 0o7777 == 0o750, "bundled plugins stay protected")
     link = BASE / "venv"
     check(link.is_symlink() and re.match(r"^venv-[0-9.]+", os.readlink(link) or ""), f"venv is now a symlink to a versioned folder ({os.readlink(link) if link.is_symlink() else 'not a link'})")
     check(any(p.name.startswith("venv.legacy-") for p in BASE.iterdir()), "the old plain virtualenv was kept as venv.legacy-*")
@@ -582,7 +641,7 @@ def run(tmp: Path, args):
     envb = {**os.environ, "DJANGO_SETTINGS_MODULE": "config.settings.development"}
     envb.pop("DATABASE_URL", None)
     pub = sh([sys.executable, "manage.py", "ravix_release", "keygen", "--key-file", str(key)], env=envb).stdout.strip().splitlines()[-1]
-    DIST.mkdir(parents=True, exist_ok=True)
+    sh(["install", "-d", "-o", "root", "-g", "ravix", "-m", "2750", str(DIST)])
     with ENV_FILE.open("a", encoding="utf-8") as f:
         f.write(f"\nRAVIX_UPDATE_DIR={DIST}\nRAVIX_TRUSTED_PUBLIC_KEYS=e2e:{pub}\nRAVIX_UPDATE_WEB_APPLY=false\n")
     sh(["systemctl", "restart", "ravix.service"])
@@ -691,7 +750,9 @@ def run(tmp: Path, args):
     check("RAVIX_INSTALL_TOKEN" not in env_pairs(), "an installed site never gets a new install token from a second install.sh")
     check(healthy(), "the site is healthy after a second install.sh")
     check(tree_hash(BASE / "themes_installed" / "e2e-theme") == before["theme"] and tree_hash(BASE / "plugins_installed" / "e2e_plugin") == before["plugin"], "the external theme and plugin are still byte-identical")
-    del pre_env, pre_nginx
+    check(ENV_FILE.read_text() == pre_env and SITE_FILE.read_text() == pre_nginx, "repeat install preserved ravix.env and nginx")
+    check(tree_hash(BASE / "media") == before["media"] and tree_hash(BASE / "plugin_data") == before["plugin_data"],
+          "repeat install preserved media and plugin_data")
 
 
 if __name__ == "__main__":

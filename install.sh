@@ -333,7 +333,21 @@ VPS_PROFILE="$(/usr/bin/python3 -I -B "$HERE/deploy/vps_preflight.py" --applicat
 ok "VPS test profile: %s" "$VPS_PROFILE"
 [ "$CHECK_ONLY" = 0 ] || exit 0
 [ "$(id -u)" = 0 ] || die "Run as root: sudo ./install.sh"
-nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data"
+layout() { /usr/bin/python3 -I -B "$HERE/deploy/install_layout.py" "$@"; }
+LAYOUT_ID="$(layout probe)" || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+MIGRATING=0
+case "$LAYOUT_ID" in
+  legacy:*|resume:*)
+    MIGRATING=1
+    SOURCE_REAL="$(realpath -e "$SRC")"
+    INSTALL_REAL="$(realpath -e "$HERE")"
+    if [ -n "$UPDATES_DIR" ] || [[ "$SOURCE_REAL/" == "$BASE/"* || "$INSTALL_REAL/" == "$BASE/"* ]]; then
+      die "Use a separate trusted release and the default directories for legacy migration."
+    fi
+    ;;
+  managed:*|fresh:*) nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data";;
+  *) die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv.";;
+esac
 if [ -n "$UPDATES_DIR" ]; then
   nginx_safe_dir "$UPDATES_DIR" updates || die "--serve-updates requires a safe /srv/ravix/updates directory."
 fi
@@ -417,12 +431,17 @@ step "System user and folders"
 if id "$APP_USER" >/dev/null 2>&1; then ok "The user %s exists" "$APP_USER"
 else
   confirm "Create the system user “%s” (no login, home=%s)?" "$APP_USER" "$BASE" || die "The user is required."
-  run adduser --system --group --home "$BASE" --shell /usr/sbin/nologin "$APP_USER"
+  run adduser --system --group --no-create-home --home "$BASE" --shell /usr/sbin/nologin "$APP_USER"
 fi
 if id "$DEPLOY_USER" >/dev/null 2>&1; then ok "The user %s exists" "$DEPLOY_USER"
 else
   confirm "Create the system user “%s” (applies updates; no login)?" "$DEPLOY_USER" || die "The user is required."
   run adduser --system --ingroup "$APP_USER" --no-create-home --home /nonexistent --shell /usr/sbin/nologin "$DEPLOY_USER"
+fi
+if [ "$DRY_RUN" = 0 ]; then
+  layout claim "$LAYOUT_ID" || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+  nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data"
+  if [ "$MIGRATING" = 1 ]; then ok "Legacy layout verified. The deploy account now controls /srv/ravix. Code and active virtualenv have not been switched."; fi
 fi
 if getent group "$APP_USER" | grep -qw www-data; then ok "www-data is a member of the group %s" "$APP_USER"
 else
@@ -434,25 +453,21 @@ need_dirs=0; for d in "${DIRS[@]}"; do [ -d "$BASE/$d" ] || need_dirs=1; done
 [ -d "$ENV_DIR" ] && [ -d "$BACKUP_DIR" ] && [ -d "$CACHE_DIR" ] || need_dirs=1
 if [ "$need_dirs" = 1 ]; then
   confirm "Create the folders under %s, %s and %s?" "$BASE" "$ENV_DIR" "$BACKUP_DIR" || die "The folders are required."
-  for d in "${DIRS[@]}"; do [ "$d" = plugin_data ] || run mkdir -p "$BASE/$d"; done
   run mkdir -p "$ENV_DIR" "$BACKUP_DIR" "$CACHE_DIR"
 else ok "The folders exist"
 fi
 if [ "$DRY_RUN" = 0 ]; then
-  chown "$DEPLOY_USER:$APP_USER" "$BASE"; chmod 750 "$BASE"
-  chown "$APP_USER:www-data" "$BASE/media"; chmod 2750 "$BASE/media"
-  nginx_safe_dir "$BASE/plugin_data" plugin prepare || die "Cannot safely prepare directory: %s" "$BASE/plugin_data"
-  for d in shop_private plugins_installed themes_installed registry_packages; do chown "$APP_USER:$APP_USER" "$BASE/$d"; chmod 750 "$BASE/$d"; done
-  for d in update_work update_backups; do chown "$DEPLOY_USER:$APP_USER" "$BASE/$d"; chmod 2750 "$BASE/$d"; done   # the executor writes; the web user may read
-  chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR"; chmod 2750 "$JOBS_DIR"
-  chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR/queue"; chmod 2770 "$JOBS_DIR/queue"
-  chown "$APP_USER:$APP_USER" "$BASE/plugin_backups"; chmod 700 "$BASE/plugin_backups"
-  chown "$APP_USER:$APP_USER" "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  # No path-based ownership change under a formerly web-writable parent.
+  layout folders || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+  if [ "$MIGRATING" = 0 ]; then
+    nginx_safe_dir "$BASE/plugin_data" plugin prepare || die "Cannot safely prepare directory: %s" "$BASE/plugin_data"
+    chown "$APP_USER:$APP_USER" "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+    chown "$APP_USER:www-data" "$CACHE_DIR"; chmod 750 "$CACHE_DIR"
+    chown root:"$APP_USER" "$ENV_DIR"; chmod 750 "$ENV_DIR"
+  fi
   if [ -n "$UPDATES_DIR" ]; then
     nginx_safe_dir "$UPDATES_DIR" updates prepare || die "Cannot safely prepare directory: %s" "$UPDATES_DIR"
   fi
-  chown "$APP_USER:www-data" "$CACHE_DIR"; chmod 750 "$CACHE_DIR"
-  chown root:"$APP_USER" "$ENV_DIR"; chmod 750 "$ENV_DIR"
 fi
 
 # ----------------------------------------------------------------- 3. virtualenv and dependencies (built FIRST: a failure here changes nothing)
@@ -493,6 +508,7 @@ fi
 
 # ----------------------------------------------------------------- 4. code
 step "Application code"
+PREVIOUS=""
 CODE_SNAP=""   # a copy of the current code, made just before it is replaced (used to put it back if the new code cannot start)
 if [ "$SRC" = "$APP_DIR" ]; then ok "The code is already in %s" "$APP_DIR"
 else
@@ -505,27 +521,38 @@ else
   fi
   if [ "$do_sync" = 1 ]; then
     if [ -f "$APP_DIR/manage.py" ] && [ "$DRY_RUN" = 0 ]; then
-      CODE_SNAP="$BASE/update_backups/code-before-install-$(date +%Y%m%d-%H%M%S).tar.gz"
-      if ! tar -czf "$CODE_SNAP" -C "$BASE" app; then rm -f "$CODE_SNAP"; die "A copy of the current code could not be made (disk full?); nothing was changed."; fi
+      CODE_SNAP="$(mktemp "$BASE/update_backups/code-before-install-XXXXXXXXXX.tar.gz")"
+      if ! tar --one-file-system -czf "$CODE_SNAP" -C "$BASE" app; then rm -f "$CODE_SNAP"; die "A copy of the current code could not be made (disk full?); nothing was changed."; fi
       chmod 600 "$CODE_SNAP"
       ok "A copy of the current code was saved: %s" "$CODE_SNAP"
     fi
-    run rsync -a --exclude='.git' --exclude='.github' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' \
+    # Never overlay a web-owned code tree as root. Populate a new tree from the
+    # trusted source, then exchange it with the original without copying user files.
+    DEST="$APP_DIR"
+    if [ "$MIGRATING" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+      PREVIOUS="$(mktemp -d "$BASE/app.previous-XXXXXXXXXX")"
+      DEST="$PREVIOUS"
+    fi
+    COPY_MODE="Du=rwx,Dg=rx,Do=,Fu=rwX,Fg=rX,Fo="
+    run rsync -a --no-devices --no-specials --safe-links --chown="$DEPLOY_USER:$APP_USER" --chmod="$COPY_MODE" --exclude='/plugins' \
+      --exclude='.git' --exclude='.github' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' \
       --exclude='db.sqlite3' --exclude='*.sqlite3' --exclude='.env' --exclude='.env.*' --exclude='/media' --exclude='/staticfiles' \
       --exclude='/shop_private' --exclude='/plugin_data' --exclude='/plugins_installed' --exclude='/plugin_backups' --exclude='/themes_installed' \
       --exclude='/registry_packages' --exclude='/update_work' --exclude='/update_backups' --exclude='/install_token' \
-      --exclude='/dist' --exclude='/keys' --exclude='*.key' --exclude='/certs' "$SRC"/ "$APP_DIR"/
-  elif [ ! -f "$APP_DIR/manage.py" ]; then die "The code is required."
+      --exclude='/dist' --exclude='/keys' --exclude='*.key' --exclude='/certs' "$SRC"/ "$DEST"/
+    if [ -d "$SRC/plugins" ]; then
+      run rsync -a --no-devices --no-specials --safe-links --chown="root:$APP_USER" --chmod="$COPY_MODE" \
+        --exclude='__pycache__' --exclude='*.pyc' "$SRC/plugins/" "$DEST/plugins/"
+    fi
+    if [ -n "$PREVIOUS" ]; then
+      ln -s "$BASE/media" "$DEST/media"
+      layout exchange "${PREVIOUS##*/}" || die "Could not safely exchange the old and new application directories."
+    fi
+  elif [ "$MIGRATING" = 1 ] || [ ! -f "$APP_DIR/manage.py" ]; then die "The code is required."
   else warn "The code was not updated"; fi
 fi
 if [ "$DRY_RUN" = 0 ] && [ -d "$APP_DIR" ]; then
-  chown -R "$DEPLOY_USER:$APP_USER" "$APP_DIR"
-  chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR"
-  # bundled plugins: read-only for the service user (as in docs/deployment.md). Because the folder is root:ravix 750, the units
-  # MUST give the process the group ravix (SupplementaryGroups=ravix), or listing it fails with PermissionError.
-  [ -d "$APP_DIR/plugins" ] && { chown -R root:"$APP_USER" "$APP_DIR/plugins"; chmod -R g-w,o-rwx "$APP_DIR/plugins"; }
   [ -e "$APP_DIR/media" ] || ln -s "$BASE/media" "$APP_DIR/media"   # MEDIA_ROOT = BASE_DIR/media
-  chown -h "$APP_USER:$APP_USER" "$APP_DIR/media" 2>/dev/null || true
 fi
 
 CODE="$APP_DIR"; [ -d "$APP_DIR/deploy" ] || CODE="$SRC"   # in dry-run the code has not been copied yet
@@ -537,8 +564,13 @@ if [ "$SWITCH_VENV" = 1 ]; then
     if ! envsh_deploy "$NEW_VENV/bin/python" manage.py check >/dev/null; then
       if [ -n "$CODE_SNAP" ] && [ -f "$CODE_SNAP" ]; then
         FAILED_APP="$BASE/app.failed-$(date +%Y%m%d-%H%M%S)"
-        if mv "$APP_DIR" "$FAILED_APP" && tar -xzf "$CODE_SNAP" -C "$BASE"; then ok "The previous code was put back (the rejected code is in %s)" "$FAILED_APP"
-        else warn "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"; fi
+        if [ -n "$PREVIOUS" ]; then
+          layout exchange "${PREVIOUS##*/}" || die "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"
+          mv -T "$PREVIOUS" "$FAILED_APP"
+        elif ! mv -T "$APP_DIR" "$FAILED_APP" || ! tar -xzf "$CODE_SNAP" -C "$BASE"; then
+          die "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"
+        fi
+        ok "The previous code was put back (the rejected code is in %s)" "$FAILED_APP"
       fi
       die "The new code cannot run in the new virtualenv. The previous code was put back and the old virtualenv was left in place; the site was not touched."
     fi

@@ -45,8 +45,10 @@ def service_units() -> list[Path]:
 class CodeOwnershipInInstallScript(SimpleTestCase):
     def test_bundled_plugins_are_root_owned_group_readable_and_closed_to_others(self):
         # the model the units must satisfy: root:<app user>, group may read, others nothing
-        self.assertRegex(INSTALL, r'chown -R root:"\$APP_USER" "\$APP_DIR/plugins"')
-        self.assertRegex(INSTALL, r'chmod -R g-w,o-rwx "\$APP_DIR/plugins"')
+        self.assertIn('--chown="root:$APP_USER" --chmod="$COPY_MODE"', INSTALL)
+        self.assertIn('"$SRC/plugins/" "$DEST/plugins/"', INSTALL)
+        self.assertIn("--exclude='/plugins'", INSTALL)
+        self.assertIn('COPY_MODE="Du=rwx,Dg=rx,Do=,Fu=rwX,Fg=rX,Fo="', INSTALL)
         self.assertRegex(INSTALL, r"(?m)^APP_USER=ravix$")
 
     def test_www_data_joins_the_app_group_not_the_other_way_round(self):
@@ -146,11 +148,14 @@ class UpdateExecutorUnits(SimpleTestCase):
             self.assertNotIn("/srv/ravix/venv", text)
 
     def test_install_script_gives_the_code_to_the_deploy_user_and_only_the_queue_to_the_web_user(self):
-        self.assertRegex(INSTALL, r'chown -R "\$DEPLOY_USER:\$APP_USER" "\$APP_DIR"')
-        self.assertRegex(INSTALL, r'chmod -R u\+rwX,g\+rX,g-w,o-rwx "\$APP_DIR"')
-        self.assertRegex(INSTALL, r'chown "\$DEPLOY_USER:\$APP_USER" "\$BASE"; chmod 750 "\$BASE"')  # the web user cannot repoint the venv symlink
-        self.assertRegex(INSTALL, r'chown "\$DEPLOY_USER:\$APP_USER" "\$JOBS_DIR/queue"; chmod 2770 "\$JOBS_DIR/queue"')
-        self.assertRegex(INSTALL, r'chown "\$DEPLOY_USER:\$APP_USER" "\$JOBS_DIR"; chmod 2750 "\$JOBS_DIR"')
+        self.assertNotRegex(INSTALL, r"\b(?:chown|chmod)\s+(-[^ ]*R|--recursive)")
+        self.assertIn('--chown="$DEPLOY_USER:$APP_USER" --chmod="$COPY_MODE"', INSTALL)
+        self.assertLess(INSTALL.index('layout claim "$LAYOUT_ID"'), INSTALL.index("layout folders"))
+        self.assertLess(INSTALL.index("layout folders"), INSTALL.index("run rsync"))
+        layout = (DEPLOY / "install_layout.py").read_text(encoding="utf-8")
+        self.assertIn("target = (deploy.pw_uid, group, 0o750)", layout)
+        self.assertIn('ensure(walk.base, "jobs", deploy.pw_uid, gid, 0o2750)', layout)
+        self.assertIn('ensure(jobs, "queue", deploy.pw_uid, gid, 0o2770)', layout)
         self.assertRegex(INSTALL, r"(?m)^DEPLOY_USER=ravix-deploy")
         self.assertRegex(INSTALL, r'adduser --system --ingroup "\$APP_USER" --no-create-home')
 

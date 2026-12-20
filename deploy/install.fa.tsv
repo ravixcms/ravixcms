@@ -157,3 +157,7 @@ A Python 3.11–3.13 interpreter with matching venv and ensurepip is required.	�
 The selected Python cannot seed virtualenvs. Install the matching venv package.	نسخهٔ انتخاب‌شدهٔ Python نمی‌تواند محیط مجازی را راه‌اندازی کند. بستهٔ venv سازگار با همان نسخه را نصب کنید.
 Unsafe plugin data directory: %s	مسیر دادهٔ افزونه امن نیست، %s
 Cannot safely prepare directory: %s	آماده‌سازی امن پوشه ممکن نیست، %s
+Unsafe installation layout. Stopped before changing the code, database or active virtualenv.	ساختار نصب امن نیست. پیش از تغییر کد، پایگاه‌داده یا محیط پایتون فعال متوقف شد.
+Use a separate trusted release and the default directories for legacy migration.	برای مهاجرت نصب قدیمی، از نسخه‌ای قابل اعتماد در پوشه‌ای جدا و مسیرهای پیش‌فرض استفاده کنید.
+Could not safely exchange the old and new application directories.	جابه‌جایی امن پوشه‌های قدیم و جدید برنامه ممکن نشد.
+Legacy layout verified. The deploy account now controls /srv/ravix. Code and active virtualenv have not been switched.	ساختار نصب قدیمی تأیید شد. اکنون مالک /srv/ravix حساب استقرار است. کد و محیط پایتون فعال هنوز جابه‌جا نشده‌اند.
