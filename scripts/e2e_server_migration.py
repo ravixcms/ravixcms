@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -422,13 +423,23 @@ def copy_source(tmp: Path, name: str) -> Path:
     return dst
 
 
+def pip_cache_state():
+    """The old installer can leave a cache on HTTPS installs. Never walk it."""
+    try:
+        info = (BASE / ".cache").lstat()
+    except FileNotFoundError:
+        return None
+    return {"owner": (info.st_uid, info.st_gid), "mode": info.st_mode, "inode": (info.st_dev, info.st_ino),
+            "size": info.st_size, "links": info.st_nlink, "mtime": info.st_mtime_ns, "ctime": info.st_ctime_ns}
+
+
 def protected_state():
     """Fingerprint active content, permissions and link targets, including the plain venv."""
     paths = [APP, BASE / "venv", ENV_FILE, BASE / "media", BASE / "plugin_data",
              BASE / "themes_installed", BASE / "plugins_installed", BASE / "shop_private"]
     if not PARTIAL:
         paths.append(Path("/etc/nginx"))
-    result = {}
+    result = {BASE / ".cache": pip_cache_state()}
     for path in paths:
         h = hashlib.sha256()
         for entry in [path, *sorted(path.rglob("*"))]:
@@ -490,6 +501,15 @@ def failed_installs(tmp: Path, data0: dict):
                   "same-device bind over plugin_data refused before handover")
         finally:
             sh(["umount", leaf])
+        if initial[BASE / ".cache"] is not None:
+            cache = str(BASE / ".cache")
+            sh(["mount", "--bind", cache, cache])
+            try:
+                mounted = install_sh(ROOT, check_rc=False)
+                check(mounted.returncode != 0 and "mount boundary at .cache" in mounted.stderr,
+                      "same-device bind over .cache refused before handover")
+            finally:
+                sh(["umount", cache])
     refused = install_sh(ROOT, check_rc=False, options=("--serve-updates", "/srv/ravix/updates"))
     check(refused.returncode != 0 and "default directories for legacy migration" in refused.stderr,
           "non-default legacy migration refused at preflight")
@@ -548,6 +568,11 @@ def run(tmp: Path, args):
     sh(f"git -C {ROOT} cat-file -e {args.old_ref}^{{commit}}")
     sh(f"git -C {ROOT} archive {args.old_ref} | tar -x -C {old}")
     install_sh(old)
+    cache = pip_cache_state()
+    if cache is not None:
+        owner = (int(sh(["id", "-u", "ravix"]).stdout), int(sh(["id", "-g", "ravix"]).stdout))
+        check(cache["owner"] == owner and cache["mode"] == stat.S_IFDIR | 0o755,
+              "old installer left a real ravix:ravix 0755 .cache")
     svc(lambda: unit_active("ravix.service"), "the old install runs ravix.service")
     svc(lambda: not (BASE / "jobs").exists() or not unit_active("ravix-update.path"), "the old install has no update executor yet (this is the pre-migration state)")
     check(sh(["id", "ravix-deploy"], check_rc=False).returncode != 0, "the user ravix-deploy does not exist yet")
@@ -577,6 +602,7 @@ def run(tmp: Path, args):
     say(f"   (snapshot: {len(data0)} tables, {sum(v['count'] for v in data0.values())} rows)")
 
     failed_installs(tmp, data0)
+    check(pip_cache_state() == cache, "failed installs and resume preserved the original .cache state")
 
     say("۳) the NEW install.sh over the old installation (the migration)")
     r = install_sh(ROOT)
@@ -587,6 +613,7 @@ def run(tmp: Path, args):
           "only the deploy account can replace the active virtualenv")
     check((BASE / "plugin_data").owner() == "ravix" and (BASE / "plugin_data").stat().st_mode & 0o7777 == 0o750,
           "plugin_data kept its original ownership and mode")
+    check(pip_cache_state() == cache, "migration preserved the original .cache state")
     check((APP / "plugins").owner() == "root" and (APP / "plugins").group() == "ravix"
           and (APP / "plugins").stat().st_mode & 0o7777 == 0o750, "bundled plugins stay protected")
     link = BASE / "venv"
@@ -753,6 +780,7 @@ def run(tmp: Path, args):
     check(ENV_FILE.read_text() == pre_env and SITE_FILE.read_text() == pre_nginx, "repeat install preserved ravix.env and nginx")
     check(tree_hash(BASE / "media") == before["media"] and tree_hash(BASE / "plugin_data") == before["plugin_data"],
           "repeat install preserved media and plugin_data")
+    check(pip_cache_state() == cache, "backup, updates, recovery and repeat install preserved the original .cache state")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Linux directory handover tests. Only the initial / descriptor and the identities are fixtures."""
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ class HandoverTests(unittest.TestCase):
         self.srv = self.root / "srv"
         self.base = self.srv / "ravix"
         self.leaf = self.base / "plugin_data"
+        self.cache = self.base / ".cache"
         self.config = self.root / "etc/ravix"
         self.env = self.config / "ravix.env"
         self.unit = self.root / "etc/systemd/system/ravix.service"
@@ -76,6 +78,113 @@ class HandoverTests(unittest.TestCase):
     def rejected(self):
         with self.assertRaises((ValueError, OSError)):
             layout.probe()
+
+    def reject_legacy_and_resume(self):
+        self.rejected()
+        os.chown(self.base, DEPLOY, GROUP)
+        try:
+            self.rejected()
+        finally:
+            os.chown(self.base, WEB, GROUP)
+
+    def test_cache_is_opaque_and_unchanged_through_handover_and_resume(self):
+        self.make(self.cache, 0o755)
+        marker = self.cache / "sentinel"
+        payload = b"\x00opaque\xff"
+        self.make(marker, 0o600, WEB, GROUP, payload)
+
+        def metadata(path):
+            s = path.lstat()
+            return s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+        before = (metadata(self.cache), metadata(marker))
+        # IN_ACCESS covers both readdir and reading the sentinel. Watch writes,
+        # metadata changes, moves, creation and deletion too. Opening the directory
+        # for fstat and ACL checks is expected and does not read its entries.
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        self.assertGreaterEqual(fd, 0)
+        self.addCleanup(os.close, fd)
+        events = 0x001 | 0x002 | 0x004 | 0x040 | 0x080 | 0x100 | 0x200 | 0x400 | 0x800
+        self.assertGreaterEqual(libc.inotify_add_watch(fd, os.fsencode(self.cache), events), 0)
+        token = layout.probe()
+        self.assertTrue(token.startswith("legacy:"))
+        layout.claim(token)
+        self.assertEqual(self.base.stat().st_uid, DEPLOY)
+        layout.folders()
+        retry = layout.probe()
+        self.assertTrue(retry.startswith("resume:"))
+        layout.claim(retry)
+        layout.folders()
+        self.assertEqual(before, (metadata(self.cache), metadata(marker)))
+        with self.assertRaises(BlockingIOError):
+            os.read(fd, 4096)
+        self.assertEqual(marker.read_bytes(), payload)
+        self.assertTrue(os.read(fd, 4096))  # positive control for the watch
+
+    def test_cache_must_be_a_directory(self):
+        self.make(self.cache, 0o755, data=b"file")
+        self.reject_legacy_and_resume()
+
+    def test_cache_rejects_live_and_dangling_links(self):
+        target = self.root / "other"
+        self.make(target, 0o755)
+        for dst in (target, self.root / "absent"):
+            with self.subTest(dst=dst):
+                self.cache.symlink_to(dst)
+                self.reject_legacy_and_resume()
+                self.cache.unlink()
+
+    def test_cache_owner_group_and_mode_are_exact(self):
+        for uid, gid, bits in ((0, GROUP, 0o755), (DEPLOY, GROUP, 0o755), (WEB, 0, 0o755),
+                               (WEB, GROUP, 0o700), (WEB, GROUP, 0o750), (WEB, GROUP, 0o775),
+                               (WEB, GROUP, 0o757), (WEB, GROUP, 0o2755), (WEB, GROUP, 0o1755)):
+            with self.subTest(uid=uid, gid=gid, mode=oct(bits)):
+                self.make(self.cache, bits, uid, gid)
+                self.reject_legacy_and_resume()
+                self.cache.rmdir()
+
+    @unittest.skipUnless(shutil.which("setfacl"), "needs the Linux acl tools")
+    def test_cache_rejects_access_and_default_acl_with_0755_mode(self):
+        self.make(self.cache, 0o755)
+        for prefix in ("", "d:"):
+            with self.subTest(prefix=prefix):
+                subprocess.run(["setfacl", "-m", f"{prefix}u:2222:rwx,{prefix}m::rx", self.cache], check=True)
+                self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o755)
+                self.reject_legacy_and_resume()
+                subprocess.run(["setfacl", "-b", "-k", self.cache], check=True)
+
+    def test_cache_rejects_bind_and_device_boundaries(self):
+        self.make(self.cache, 0o755)
+        identity = layout.identity
+        inode = self.cache.stat().st_ino
+        for device_change in (False, True):
+            def crossed(fd):
+                dev, ino, mnt = identity(fd)
+                if ino != inode:
+                    return dev, ino, mnt
+                return dev + int(device_change), ino, mnt + int(not device_change)
+
+            with self.subTest(device_change=device_change), patch.object(layout, "identity", crossed):
+                self.reject_legacy_and_resume()
+
+    def test_cache_replacement_invalidates_preflight(self):
+        self.make(self.cache, 0o755)
+        token = layout.probe()
+        self.cache.rename(self.root / "old-cache")
+        self.make(self.cache, 0o755)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            layout.claim(token)
+        self.assertEqual(self.base.stat().st_uid, WEB)
+
+    def test_cache_does_not_authorize_other_entries(self):
+        self.make(self.cache, 0o755)
+        for name in (".local", ".cache.old", ".Cache", ".config", "cache", "unrelated"):
+            with self.subTest(name=name):
+                path = self.base / name
+                self.make(path, 0o755)
+                self.reject_legacy_and_resume()
+                path.rmdir()
 
     def test_only_parent_changes_and_repeat_is_noop(self):
         keep = self.leaf / "keep"

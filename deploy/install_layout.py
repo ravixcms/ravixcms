@@ -81,9 +81,8 @@ class Walk(contextlib.ExitStack):
         dev, ino, mnt = identity(fd)
         if parent is not None:
             require((dev, mnt) == (os.fstat(parent).st_dev, mount_id(parent)), f"mount boundary at {name}")
-        # Include the change time of the two transferred path components to
-        # detect remove/recreate even when the filesystem recycles an inode.
-        stamp = info.st_ctime_ns if name == "plugin_data" or (parent is not None and parent == getattr(self, "srv", None)) else 0
+        # Detect replacement even when the filesystem recycles an inode.
+        stamp = info.st_ctime_ns if name in ("plugin_data", ".cache") or (parent is not None and parent == getattr(self, "srv", None)) else 0
         self.records.append((name, dev, ino, mnt, *attributes(fd), stamp))
         return fd
 
@@ -152,6 +151,11 @@ class Walk(contextlib.ExitStack):
         names = set(os.listdir(self.base))
         if ".gunicorn" in names:
             self.legacy_dir(self.base, ".gunicorn", uid, www, 0o700)
+        if ".cache" in names:
+            # Old pip runs as ravix with HOME=/srv/ravix. Check only the directory
+            # itself, never its contents. Keep it out of the managed data paths.
+            self.legacy_dir(self.base, ".cache", uid, group, 0o755)
+            names.remove(".cache")
         extra = names - {*DATA.values(), "media", "app", "venv", "update_backups", ".gunicorn"}
         if os.fstat(self.base).st_uid == uid:
             require(not extra, "unrecognized entries under legacy /srv/ravix")
