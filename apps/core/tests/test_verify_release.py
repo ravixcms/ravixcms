@@ -12,10 +12,13 @@ from scripts.verify_release import REQUIRED, official_key_problems
 
 
 class VerifyReleaseTests(unittest.TestCase):
-    def test_archive_excludes_build_tools_and_verifier_rejects_each_one(self):
+    def test_archive_and_verifier_exclude_build_tools_and_test_modules(self):
         tools = ("scripts/ci_install_browser.sh", "scripts/ci_pg_client.sh",
                  "scripts/lighthouse_studio.py", "scripts/make_hash_lock.py")
+        test_modules = ("apps/core/testing.py", "config/testrunner.py")
+        excluded = tools + test_modules
         keep = {*REQUIRED, "scripts/vps_smoke.sh", "scripts/vps_smoke_check_log.sh", "scripts/ravix_sign.py",
+                "config/settings/base.py", "config/wsgi.py", "config/asgi.py",
                 "install.sh", "apps/installer/services.py", "deploy/install_layout.py", "deploy/vps_preflight.py",
                 "deploy/restore_backup.py", "deploy/restore_guard.py", "deploy/media_layout.py"}
         root = f"ravix-{RAVIX_VERSION}/"
@@ -23,7 +26,7 @@ class VerifyReleaseTests(unittest.TestCase):
             # Use the working copy's attributes without changing the project's index or requiring a commit.
             repo = Path(tmp, "source")
             subprocess.run(["git", "init", "-q", repo], check=True)
-            for name in {*keep, *tools, ".gitattributes", "apps/core/official.py"}:
+            for name in {*keep, *excluded, ".gitattributes", "apps/core/official.py"}:
                 target = repo / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(Path(name).read_bytes())
@@ -33,12 +36,12 @@ class VerifyReleaseTests(unittest.TestCase):
             archive = Path(tmp, f"ravix-{RAVIX_VERSION}.zip")
             archive.write_bytes(clean)
             with zipfile.ZipFile(archive) as package:
-                for name in tools:
+                for name in excluded:
                     self.assertNotIn(root + name, package.namelist())
                 for name in keep:
                     self.assertEqual(package.read(root + name), Path(name).read_bytes(), name)
 
-            for extra in (None, *tools):
+            for extra in (None, *excluded):
                 with self.subTest(extra=extra):
                     if extra:
                         archive.write_bytes(clean)
@@ -52,7 +55,8 @@ class VerifyReleaseTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 1 if extra else 0, result.stdout + result.stderr)
                     if extra:
-                        self.assertIn("ابزار CI یا ساخت بسته", result.stdout)
+                        reason = "ماژول آزمون" if extra in test_modules else "ابزار CI یا ساخت بسته"
+                        self.assertIn(reason, result.stdout)
                         self.assertEqual(result.stdout.count("FAIL  "), 1, result.stdout)
 
     def test_two_distinct_public_keys_pass(self):

@@ -31,6 +31,7 @@ REQUIRED = [
 FORBIDDEN = [
     (r"(^|/)tests?(/|$)", "پوشهٔ آزمون"),
     (r"(^|/)test_[^/]*\.py$", "فایل آزمون"),
+    (r"^(apps/core/testing\.py|config/testrunner\.py)$", "ماژول آزمون"),
     (r"^\.github(/|$)", "زیرساخت CI"),
     (r"^\.gitattributes$", ".gitattributes"),
     (r"^scripts/(e2e_[^/]*|verify_release\.py|vps_theme_install_check\.py|bandit_check\.sh)$", "اسکریپت آزمایش/انتشار"),
