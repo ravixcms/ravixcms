@@ -3,7 +3,7 @@
 
 ## [Unreleased]
 
-## [0.11.0] - Unreleased
+## [0.11.0] - 2026-12-21
 
 **Before upgrading an existing Docker site with media**, follow the [offline migration guide](docs/restore-recovery.md). Stop writers, including scheduled backups, and take a snapshot. Keep the existing mounts and use the new image to run `media_layout.py --migrate` and `--check` before restarting the web service. A rebuild alone stops at the legacy media check.
 
