@@ -1,14 +1,34 @@
 # CI و فرایند انتشار نسخه‌دار (GitHub)
 
-> **وضعیت راستی‌آزمایی:** گردش‌کارها روی GitHub واقعی اجرا **نشده‌اند**. با `actionlint` سنجیده شدند و مرحله‌های اصلی همان دستورها محلی اجرا شدند (آزمون روی Python 3.11/3.12/3.13 با SQLite و روی PostgreSQL 16 با Python 3.13، `e2e_backup_restore` و `e2e_updater` روی PG16، `pip-audit`، `bandit`، `check --deploy`، ساخت و `verify_release.py` بستهٔ zip). اجرا نشده: ساخت/push image داکر، کش `gha`، Release واقعی، و ساخت Python 3.12 + PostgreSQL در خودِ runner. **اولین اجرا را روی تگ آزمایشی (`v0.0.0-test`… که با نسخهٔ کد نمی‌خواند و در preflight رد می‌شود؛ پس از bump موقت نسخه، `v<نسخه>-rc1`) امتحان کنید.**
+## نتایج نامزد 0.11.0 در GitHub
+
+این نتایج فقط به کامیت [`f300bbc86bf5a203ae5570476dcab27f404ed1b1`](https://github.com/ravixcms/ravixcms/commit/f300bbc86bf5a203ae5570476dcab27f404ed1b1) در [PR شمارهٔ ۲۶](https://github.com/ravixcms/ravixcms/pull/26) مربوط‌اند. هر ۲۷ بررسی موفق بود.
+
+| بررسی | نتیجه |
+|---|---|
+| [CI](https://github.com/ravixcms/ravixcms/actions/runs/50654424878) | ۲۳ از ۲۳ Job موفق |
+| [CodeQL مدیریت‌شده](https://github.com/ravixcms/ravixcms/actions/runs/50654421043) | ۳ از ۳ Job موفق برای Python، JavaScript/TypeScript و GitHub Actions |
+| [گیت مستقل CodeQL](https://github.com/ravixcms/ravixcms/runs/156303164065) | موفق، صفر هشدار جدید در کد تغییرکردهٔ این PR |
+
+[مهاجرت واقعی سرور](https://github.com/ravixcms/ravixcms/actions/runs/50654424878/job/156302987644) یکی از ۲۳ Job موفق CI بود. روی Ubuntu 24.04 با systemd، PostgreSQL و Nginx، نصب قدیمی `0.10.0` از کامیت `2c9c074` به چیدمان جدید منتقل شد. آزمون با `--no-ssl` اجرا شد و صدور گواهی یا TLS واقعی را پوشش نمی‌دهد.
+
+**نسخهٔ 0.11.0 هنوز منتشر نشده است.** گردش‌کار Release برای این نسخه اجرا نشده و تگ نسخه و GitHub Release ایجاد نشده‌اند. CI تصویر Docker را ساخت و بررسی کرد. این تصویر در GHCR منتشر نشده و استقرار (Deploy) انجام نشده است.
+
+### نکات ارتقا و بازیابی
+
+- اگر نصب قبلی Docker فایل رسانه‌ای دارد، [راهنمای انتقال و بازیابی آفلاین](restore-recovery.md) را دنبال کنید. همهٔ نویسنده‌ها از جمله سرویس `backup` را متوقف کنید، snapshot بگیرید و پیش از راه‌اندازی وب، با تصویر جدید و اتصال‌های قبلی `media_layout.py --migrate` و سپس `--check` را اجرا کنید. اجرای مستقیم `docker compose up -d --build` این انتقال را انجام نمی‌دهد.
+- هنگام [بازگشت دستی](upgrade.md) با پشتیبان PostgreSQL، گزینه‌های `--exit-on-error` و `--single-transaction` را به فرمان `pg_restore` اضافه کنید. پیش از راه‌اندازی مجدد، موفقیت فرمان و هماهنگی پایگاه داده و فایل‌ها را بررسی کنید.
 
 ## CI (`.github/workflows/ci.yml`)
-اجرا با push به `main`، هر pull request، هفتگی (دوشنبه) و دستی؛ `release.yml` همین فایل را با `workflow_call` فرا می‌خواند.
+CI برای هر pull request، پس از push به `main`، دوشنبه‌ها و با درخواست دستی اجرا می‌شود. `release.yml` همین فایل را با `workflow_call` فرا می‌خواند. جدول زیر بخشی از آزمون‌ها را نشان می‌دهد.
 
 | Job | چه می‌کند |
 |---|---|
 | `migrations` | `makemigrations --check --dry-run` (migration جاافتاده ⇒ شکست) و `manage.py check` |
-| `test` | ماتریس **Python 3.12 / 3.13 × SQLite / PostgreSQL 16** (service container)، به‌علاوهٔ یک اجرا با `RAVIX_SHOP_ENABLED=false`. آزمون‌ها سریال اجرا می‌شوند (پایگاه‌داده و کش مشترک‌اند) |
+| `test` | Python 3.11، 3.12 و 3.13 روی SQLite و PostgreSQL 16، به‌علاوهٔ دو اجرای جداگانه روی SQLite و Python 3.13 با فروشگاه یا Studio غیرفعال |
+| `test-mariadb` و `shared-hosting` | MariaDB 10.11 با Python 3.13 و نصب هاست اشتراکی با Python 3.11 بدون root، Redis یا systemd |
+| `hash-lock` | نصب تمیز با `--require-hashes` و اجرای `pip check` روی Python 3.11 تا 3.13 |
+| `server-migration` | مهاجرت نصب قدیمی، حفظ داده‌ها و آزمون مسیرهای شکست و بازیابی روی سرور آزمایشی |
 | `e2e-postgres` | `scripts/e2e_backup_restore.py` و `scripts/e2e_updater.py` روی PG16 با `pg_dump/pg_restore` هم‌نسخه |
 | `security` | `pip-audit -r requirements.lock --no-deps --strict`؛ `bandit` با baseline؛ `check --deploy --fail-level WARNING` |
 | `docker-build` | ساخت image (بدون push)، اجرای `manage.py check` درونش، و بررسی غیر root بودن |
@@ -20,7 +40,7 @@
 اگر شکست خورد، نسخهٔ پین‌شده در `requirements.lock` آسیب‌پذیری شناخته‌شده دارد؛ آن را ارتقا دهید (Dependabot هفتگی PR می‌دهد). اجرای هفتگی برای همین است که بدون commit هم خبر برسد.
 
 ## انتشار (`.github/workflows/release.yml`)
-1. `apps/core/version.py` → `RAVIX_VERSION` را بالا ببرید و در `CHANGELOG.md` بخش `## [X.Y.Z]` بنویسید.
+1. نسخهٔ `RAVIX_VERSION` در `apps/core/version.py` را با عنوان `## [X.Y.Z]` در `CHANGELOG.md` تطبیق دهید. تا زمان انتشار، پس از شمارهٔ نسخه `- Unreleased` بنویسید. هنگام انتشار، آن را با تاریخ واقعی انتشار به قالب `- YYYY-MM-DD` جایگزین کنید.
 2. commit را به `main` ببرید و CI سبز شود.
 3. تگ: `git tag -a vX.Y.Z -m "Ravix X.Y.Z" && git push origin vX.Y.Z` (برای پیش‌انتشار `vX.Y.Z-rc1`).
 4. خودکار: **preflight** (تگ = `RAVIX_VERSION`، بخش CHANGELOG موجود، commit در تاریخچهٔ `main`) ← **ci** (همهٔ بالا) ← موازی: **package** (`ravix-X.Y.Z.zip` با `TZ=UTC` + `SHA256SUMS` + `verify_release.py`) و **docker** (image روی `ghcr.io/ravixcms/ravixcms` با برچسب `X.Y.Z`، `X.Y` و `latest`؛ برای نسخهٔ `-rc/-beta` فقط برچسب خودش؛ provenance و SBOM روشن) ← **release** (GitHub Release با zip و `SHA256SUMS`؛ تگ دارای `-` به‌صورت pre-release).
