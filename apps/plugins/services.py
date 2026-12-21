@@ -275,6 +275,10 @@ def uninstall(slug, user, *, purge_data=False, remove_files=False, request=None)
         raise PluginError(gettext("Disable the plugin first."))
     if any(slug in (r.manifest.get("requires") or {}) for r in PluginRecord.objects.exclude(slug=slug)):
         raise PluginError(gettext("Other installed plugins depend on it."))
+    if remove_files:
+        from . import installer  # import تنبل: installer به services وابسته است
+
+        installer.require_managed_install_root(installer.install_root())
     if purge_data and rec.manifest.get("models"):
         item = discovery.find(slug)
         if item is None or not item.valid or fingerprint(item.path) != rec.fingerprint:
@@ -285,8 +289,6 @@ def uninstall(slug, user, *, purge_data=False, remove_files=False, request=None)
     events.log_event(slug, "uninstall", (gettext("Removed%(value)s") % {"value": (gettext(" (the data was deleted too).") if purge_data else gettext(" (the data was kept)."))}), actor=user)
     _audit(request, (gettext("Remove plugin “%(name)s”") % {"name": rec.name}), slug)
     if remove_files:
-        from . import installer  # import تنبل: installer به services وابسته است
-
         installer.remove_files(slug, user)
 
 

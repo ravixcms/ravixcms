@@ -67,17 +67,19 @@ def official_key_problems(text: str) -> list[str]:
     except (SyntaxError, StopIteration, ValueError):
         return ["OFFICIAL_PUBLIC_KEYS was not found in apps/core/official.py"]
     problems, ids = [], set()
-    for item in items:
-        parts = str(item).split(":")
+    if not isinstance(items, (list, tuple)):
+        return ["OFFICIAL_PUBLIC_KEYS must be a list or tuple"]
+    for number, item in enumerate(items, start=1):
+        parts = item.split(":") if isinstance(item, str) else []
         if len(parts) != 3 or not parts[0].strip() or parts[1] != "core":
-            problems.append(f"entry must look like label:core:KEY — {str(item)[:24]}")
+            problems.append(f"entry {number} must look like label:core:KEY")
             continue
         try:
             raw = base64.b64decode(parts[2], validate=True)
         except ValueError:
             raw = b""
         if len(raw) != 32:
-            problems.append(f"not a 32-byte public key — {parts[0]}")
+            problems.append(f"entry {number} is not a 32-byte public key")
             continue
         ids.add(hashlib.sha256(raw).hexdigest()[:16])
     if len(ids) < MIN_OFFICIAL_KEYS:
@@ -107,7 +109,7 @@ def main(argv):
     check("ZIP سالم است (CRC همهٔ فایل‌ها)", zf.testzip() is None)
     names = [i.filename for i in zf.infolist() if not i.is_dir()]
     m = re.fullmatch(r"ravix-(\d+\.\d+\.\d+[^/]*)\.zip", path.name)
-    check("نام فایل به شکل ravix-X.Y.Z.zip است", bool(m), path.name)
+    check("نام فایل به شکل ravix-X.Y.Z.zip است", bool(m))
     root = f"ravix-{m.group(1)}/" if m else None
     check("همهٔ فایل‌ها زیر یک پوشهٔ ریشهٔ ravix-X.Y.Z/ هستند", root and all(n.startswith(root) for n in names))
     rel = [n[len(root):] for n in names] if root else names
@@ -115,14 +117,14 @@ def main(argv):
     ver_file = next((n for n in names if n.endswith("apps/core/version.py")), None)
     inner = re.search(r'RAVIX_VERSION = "([^"]+)"', zf.read(ver_file).decode()).group(1) if ver_file else None
     base = lambda v: v.split("-")[0]  # v0.9.0-rc1 ← RAVIX_VERSION = 0.9.0 (مثل مرحلهٔ تطبیق تگ در release.yml)
-    check("RAVIX_VERSION درون بسته با شمارهٔ نسخهٔ نام فایل یکی است", m and inner == base(m.group(1)), f"{inner} ≠ {m.group(1) if m else '?'}")
+    check("RAVIX_VERSION درون بسته با شمارهٔ نسخهٔ نام فایل یکی است", m and inner == base(m.group(1)), "check apps/core/version.py and the archive name")
     if want:
-        check("نسخهٔ بسته با --version یکی است", inner == base(want), f"{inner} ≠ {want}")
+        check("نسخهٔ بسته با --version یکی است", inner == base(want), "check apps/core/version.py and --version")
 
     missing = [r for r in REQUIRED if r not in rel]
     check("همهٔ فایل‌های ضروری هستند", not missing, ", ".join(missing))
     bad = [(r, why) for r in rel for pat, why in FORBIDDEN if re.search(pat, r)]
-    check("هیچ فایل ممنوعی در بسته نیست", not bad, "; ".join(f"{r} ({w})" for r, w in bad[:8]))
+    check("هیچ فایل ممنوعی در بسته نیست", not bad, "; ".join(sorted({why for _, why in bad})))
 
     off = next((n for n, r in zip(names, rel) if r == "apps/core/official.py"), None)
     off_problems = official_key_problems(zf.read(off).decode("utf-8")) if off else ["apps/core/official.py is missing"]
@@ -134,14 +136,14 @@ def main(argv):
             blob = zf.read(n)
             for pat, why in SECRET_PATTERNS:
                 if pat.search(blob):
-                    hits.append(f"{r} ({why})")
-    check("الگوی اسرار (کلید خصوصی/توکن) در فایل‌های متنی نیست", not hits, "; ".join(hits[:8]))
+                    hits.append(why)
+    check("الگوی اسرار (کلید خصوصی/توکن) در فایل‌های متنی نیست", not hits, "; ".join(sorted(set(hits))))
     check("هیچ فایلی بزرگ‌تر از 5MB نیست (بستهٔ کد، نه داده)", all(i.file_size < 5 * 1024 * 1024 for i in zf.infolist()))
 
     sums = path.with_name("SHA256SUMS")
     if sums.exists():
         line = next((l for l in sums.read_text().splitlines() if l.strip().endswith(path.name)), "")
-        check("SHA-256 با SHA256SUMS یکی است", line.split()[:1] == [sha], line[:20])
+        check("SHA-256 با SHA256SUMS یکی است", line.split()[:1] == [sha])
     else:
         print("INFO  SHA256SUMS کنار فایل نیست؛ بررسی هش انجام نشد")
 

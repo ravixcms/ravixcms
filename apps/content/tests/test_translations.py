@@ -272,9 +272,9 @@ class PublicTests(TestCase):
         self.assertEqual(links["fr"], "/fr/blog/")  # no French version: the blog of that language, as before
 
     def test_the_language_view_redirects_to_the_translation(self):
-        resp = self.client.post(reverse("set_language"), {"language": "fa", "next": "/en/blog/hello/"})
+        resp = self.client.post(reverse("set_language"), {"language": "fa", "next": "/en/blog/hello/"}, HTTP_ORIGIN="http://testserver")
         self.assertEqual(resp["Location"], "/fa/blog/salam/")
-        resp = self.client.post(reverse("set_language"), {"language": "fr", "next": "/en/blog/hello/"})
+        resp = self.client.post(reverse("set_language"), {"language": "fr", "next": "/en/blog/hello/"}, HTTP_ORIGIN="http://testserver")
         self.assertEqual(resp["Location"], "/fr/blog/hello/")  # unchanged behaviour when there is no translation
 
     def test_the_sitemap_lists_the_alternates_of_a_group(self):

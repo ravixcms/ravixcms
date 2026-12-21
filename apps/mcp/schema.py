@@ -3,7 +3,9 @@ from __future__ import annotations
 
 
 class Invalid(Exception):
-    pass
+    def __init__(self, public_message):
+        super().__init__(public_message)
+        self.public_message = public_message
 
 
 def _type_ok(value, expected: str) -> bool:

@@ -1,3 +1,5 @@
+from unittest import mock
+
 import os
 
 from django.test import Client, override_settings
@@ -130,6 +132,14 @@ class PublicApiTests(HubTestCase):
 
 
 class PublishApiTests(HubTestCase):
+    def test_publish_does_not_return_internal_service_errors(self):
+        from apps.pluginhub.services import HubError
+
+        with mock.patch("apps.pluginhub.api.services.upload_version", side_effect=HubError("private diagnostic")):
+            response = self.api_publish(make_zip(), token=self.token())
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("private diagnostic", response.json()["error"])
+
     def test_requires_token(self):
         self.assertEqual(self.api_publish(make_zip()).status_code, 401)
         self.assertEqual(self.api_publish(make_zip(), token="rvn_wrong").status_code, 401)

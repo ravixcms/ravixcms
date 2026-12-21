@@ -121,9 +121,13 @@ def api(page, url, method="GET", body=None):
 
 def open_editor(page, base, kind="page", pk=1):
     page.goto(f"{base}/panel/studio/{kind}/{pk}/")
+    wait_editor_ready(page)
+    time.sleep(0.6)
+
+
+def wait_editor_ready(page):
     wait_js(page, "document.getElementById('stu') && document.getElementById('stu').dataset.state === 'ready'")
     wait_js(page, "document.getElementById('stu-frame').contentDocument && document.getElementById('stu-frame').contentDocument.getElementById('st-mount')")
-    time.sleep(0.6)
 
 
 def doc_state(page):
@@ -234,13 +238,54 @@ def run_scenarios(base):
         bg = page.locator('#stu-inspector input[type=text][placeholder*="#"]').first
         bg.fill("#112233")
         wait_saved(page)
-        d = doc_state(page)["document"]["sections"][0]["style"]
+        saved = doc_state(page)
+        d = saved["document"]["sections"][0]["style"]
         check("the value is stored under tablet only", d.get("tablet", {}) and "desktop" not in d, d)
         page.locator('[data-device="desktop"]').click()
 
         print("\n[6] Reload keeps the draft; versions and publishing")
-        open_editor(page, base)
-        check("after a reload the page structure is still there", count_in_preview(page, "section") == 1)
+        # Exercise the race deterministically: let the iframe signal readiness
+        # before the editor receives the saved state. Record the first render request.
+        page.add_init_script("""
+            if (window === window.top) {
+                const frameReady = new Promise(resolve => {
+                    window.addEventListener('message', event => {
+                        const frame = document.getElementById('stu-frame');
+                        if (frame && event.origin === location.origin && event.source === frame.contentWindow
+                            && event.data?.st === 'ready') resolve();
+                    });
+                });
+                const fetchOriginal = window.fetch;
+                window.fetch = (url, options) => {
+                    if (String(url).endsWith('/api/render/') && window.firstStudioRender === undefined) {
+                        window.firstStudioRender = JSON.parse(options.body).document.sections.map(section => section.id);
+                    }
+                    const response = fetchOriginal.call(window, url, options);
+                    return String(url).endsWith('/api/state/')
+                        ? Promise.all([response, frameReady]).then(([result]) => result)
+                        : response;
+                };
+            }
+        """)
+        page.reload()
+        wait_editor_ready(page)
+        restored = doc_state(page)
+        sections = saved["document"]["sections"]
+        ids = []
+        for section in sections:
+            ids.append(section["id"])
+            for column in section["columns"]:
+                ids.append(column["id"])
+                ids.extend(widget["id"] for widget in column["widgets"])
+        structure = """[...document.getElementById('stu-frame').contentDocument
+            .querySelectorAll('#st-mount [data-st-id]')].map(node => node.dataset.stId)"""
+        wait_js(page, f"JSON.stringify({structure}) === JSON.stringify({json.dumps(ids)})")
+        wait_js(page, "Array.isArray(window.firstStudioRender)")
+        check("after a reload the page structure is still there",
+              len(sections) == 1 and d.get("tablet", {}).get("color") == "#112233"
+              and restored["revision"] == saved["revision"] and restored["document"] == saved["document"]
+              and page.evaluate("window.firstStudioRender") == [section["id"] for section in sections],
+              f"saved revision {saved['revision']}, reloaded revision {restored['revision']}")
         page.locator("#stu-save-version").click()
         page.locator("#stu-dialog .stu-primary, #stu-dialog-foot .stu-primary").first.click()
         time.sleep(0.8)

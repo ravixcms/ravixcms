@@ -14,7 +14,7 @@ from django.apps import apps as django_apps
 from django.conf import settings
 from django.core.cache import cache
 
-from . import versions
+from . import registry_network, versions
 from .services import PluginError
 
 logger = logging.getLogger("ravix.plugins")
@@ -39,19 +39,36 @@ def user_agent() -> str:
 
 
 def http_get(url: str, max_bytes: int, allow_insecure: bool = False, timeout: int = 30) -> tuple[bytes, dict]:
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        proxy = urllib.parse.urlsplit(getattr(settings, "RAVIX_REGISTRY_CONNECT_PROXY", ""))
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.port == 0:
+            raise ValueError
+        if proxy.geturl() and (
+            parsed.scheme != "https" or proxy.scheme != "http" or not proxy.hostname
+            or proxy.username is not None or proxy.password is not None
+            or proxy.path not in ("", "/") or proxy.query or proxy.fragment
+            or proxy.port == 0
+        ):
+            raise ValueError
+    except ValueError:
+        raise RegistryUnavailable(gettext("Invalid registry or CONNECT proxy configuration.")) from None
     if parsed.scheme != "https" and not (allow_insecure and settings.DEBUG and parsed.scheme == "http"):
         raise RegistryUnavailable(gettext("Only HTTPS addresses are allowed."))
     req = urllib.request.Request(url, headers={"User-Agent": user_agent()})
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect(),
+        registry_network.RegistryHTTPHandler(),
+        registry_network.RegistryHTTPSHandler(proxy if proxy.geturl() else None),
+    )
     try:
         with opener.open(req, timeout=timeout) as resp:
             data = resp.read(max_bytes + 1)
             headers = dict(resp.headers)
     except urllib.error.HTTPError as exc:
         raise RegistryUnavailable((gettext("The registry returned an error (%(code)s).") % {"code": exc.code}))
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RegistryUnavailable((gettext("Cannot connect to the registry: %(exc)s") % {"exc": exc}))
+    except (urllib.error.URLError, OSError, ValueError):
+        raise RegistryUnavailable(gettext("Cannot connect to the registry.")) from None
     if len(data) > max_bytes:
         raise RegistryUnavailable(gettext("The registry response exceeds the size limit."))
     return data, headers

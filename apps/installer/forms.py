@@ -14,7 +14,7 @@ from . import services, token
 class InstallForm(StyledFormMixin, forms.Form):
     install_token = forms.CharField(label=gettext_lazy("Install token"), required=False, strip=True,
                                     widget=forms.TextInput(attrs={"dir": "ltr", "autocomplete": "off"}),
-                                    help_text=gettext_lazy("It is printed in the service log; or run: python manage.py ravix_install_token"))
+                                    help_text=gettext_lazy("To retrieve it, run: python manage.py ravix_install_token"))
     site_name = forms.CharField(label=gettext_lazy("Site name"), max_length=120)
     language = forms.ChoiceField(label=gettext_lazy("Language"), choices=language_choices)
     timezone = forms.ChoiceField(label=gettext_lazy("Time zone"), choices=timezone_choices)

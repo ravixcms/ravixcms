@@ -10,6 +10,7 @@ import os
 WORKER_MB = 250      # a worker (Django + 2 threads + caches) after some hours of traffic
 RESERVED_MB = 700    # operating system + PostgreSQL + nginx on the same server
 MAX_WORKERS = 16
+PROFILE_CAPS = {"economy": 1, "standard": 3, "professional": 7}
 
 
 def _int_env(name: str, default: int | None = None) -> int | None:
@@ -72,7 +73,8 @@ def choose_workers() -> int:
     explicit = _int_env("GUNICORN_WORKERS") or _int_env("WEB_CONCURRENCY")
     if explicit:
         return explicit
-    return default_workers(cpu_count(), memory_mb(), _int_env("RAVIX_WORKER_MB", WORKER_MB), _int_env("RAVIX_RESERVED_MB", RESERVED_MB))
+    estimated = default_workers(cpu_count(), memory_mb(), _int_env("RAVIX_WORKER_MB", WORKER_MB), _int_env("RAVIX_RESERVED_MB", RESERVED_MB))
+    return min(estimated, PROFILE_CAPS.get(os.environ.get("RAVIX_VPS_PROFILE"), MAX_WORKERS))
 
 
 bind = os.environ.get("GUNICORN_BIND", "unix:/run/ravix/gunicorn.sock")
@@ -91,4 +93,9 @@ forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
 
 
 def on_starting(server):
+    from deploy.restore_guard import service_lock
+
+    # Held for the lifetime of the master, including worker reloads.
+    server.ravix_restore_guard = service_lock()
+    server.ravix_restore_guard.__enter__()
     server.log.info("Ravix: %s workers × %s threads (CPUs: %s, memory: %s MiB)", workers, threads, cpu_count(), memory_mb() or "unknown")

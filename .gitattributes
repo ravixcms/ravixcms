@@ -11,6 +11,7 @@ apps/*/tests export-ignore
 
 # اسکریپت‌های آزمایش و انتشار (فقط توسعه‌دهنده/ناشر)
 scripts/e2e_*.py export-ignore
+scripts/test_vps_preflight.py export-ignore
 scripts/verify_release.py export-ignore
 scripts/bandit_check.sh export-ignore
 .bandit-baseline.json export-ignore

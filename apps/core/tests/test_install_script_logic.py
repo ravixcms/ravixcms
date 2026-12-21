@@ -462,16 +462,16 @@ class PluginFilesLocationTests(SimpleTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "site")
             path.write_text(NGINX)
-            proc = run_bash(f"{PLUGIN_FUNCS}\nnginx_render_plugin_files {path} /files/ /data/pd/; echo rc=$?")
+            proc = run_bash(f"{PLUGIN_FUNCS}\nnginx_render_plugin_files {path} /files/ /data/ravix/plugin_data/; echo rc=$?")
             self.assertIn("rc=0", proc.stdout)
             text = path.read_text()
             self.assertIn("location /files/ {", text)
-            self.assertIn("alias /data/pd/;", text)
+            self.assertIn("alias /data/ravix/plugin_data/;", text)
             self.assertNotIn("/_plugin_files/", text)
 
     @skipUnless(shutil.which("nginx"), "nginx is not installed")
     def test_the_patched_file_passes_nginx_t_and_the_location_is_internal(self):
-        _rc, text = add_block(NGINX.replace("location /_plugin_files/", "location /gone/"), "/_plugin_files/", "/tmp")
+        _rc, text = add_block(NGINX.replace("location /_plugin_files/", "location /gone/"), "/_plugin_files/", "/srv/ravix/plugin_data")
         with tempfile.TemporaryDirectory() as tmp:
             proc = nginx_test(text.replace("/srv/ravix/", f"{tmp}/").replace("include /etc/nginx/ravix-proxy.conf;", "return 204;"), tmp)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -487,6 +487,78 @@ def add_updates(text: str, folder="/srv/ravix/updates") -> tuple[int, str]:
         path.write_text(text)
         proc = run_bash(f"{UPDATES_FUNCS}\nnginx_add_updates {path} '{folder}'; echo \"rc=$?\"")
         return int(re.search(r"rc=(\d+)", proc.stdout).group(1)), path.read_text()
+
+
+class NginxDirectorySafetyTests(SimpleTestCase):
+    def setUp(self):
+        self.anchor = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.parent = self.anchor / "ravix"
+        self.parent.mkdir(mode=0o750)
+        self.leaf = self.parent / "updates"
+
+    def check_path(self, path, role="updates", action="check"):
+        # Redirect only the fixed anchor and account names into this disposable fixture.
+        helper = bash_function("nginx_safe_dir").replace('anchor = "/srv"', f'anchor = "{self.anchor}"')
+        helper = helper.replace('uid_for("ravix")', 'uid_for("nobody")')
+        if os.geteuid() != 0:
+            helper = helper.replace('root.st_uid != 0', 'root.st_uid != os.geteuid()')
+            helper = helper.replace('(0, uid_for("ravix-deploy"))', '(os.geteuid(), None)')
+            helper = helper.replace('(0, uid)', '(os.geteuid(), uid)')
+        return run_bash(helper + '\nnginx_safe_dir "$DIR" "$ROLE" "$ACTION"', DIR=str(path),
+                        ROLE=role, ACTION=action).returncode
+
+    def test_traversal_and_dot_components_are_rejected(self):
+        self.assertEqual(self.check_path(self.leaf), 0)
+        for part in ("../ravix/updates", "./updates", "updates/..", "updates/../app", "/updates"):
+            self.assertNotEqual(self.check_path(f"{self.parent}/{part}"), 0)
+        for bad in ("/srv/ravix/../ravix/updates", "/srv/ravix/./updates", "/srv/ravix/updates/../../etc"):
+            self.assertEqual(add_updates(PF_CERTBOT_SITE, bad), (1, PF_CERTBOT_SITE))
+
+    def test_role_boundaries_and_sensitive_directories(self):
+        for path in ("/", "/etc", "/var", "/srv", "/srv/ravix", "/srv/ravix/app", "/srv/ravix/media",
+                     "/srv/ravix/plugin_data", "/var/backups/ravix", "/tmp/updates"):
+            self.assertEqual(add_updates(PF_CERTBOT_SITE, path), (1, PF_CERTBOT_SITE))
+        self.assertEqual(add_block(PF_CERTBOT_SITE, folder="/srv/ravix/updates"), (1, PF_CERTBOT_SITE))
+        self.assertEqual(add_block(PF_CERTBOT_SITE, prefix="/../files/"), (1, PF_CERTBOT_SITE))
+
+    def test_leaf_link_and_non_directory_leave_target_intact(self):
+        victim = self.anchor / "protected"
+        victim.mkdir(mode=0o700)
+        before = victim.stat()
+        self.leaf.symlink_to(victim)
+        for action in ("check", "prepare"):
+            self.assertNotEqual(self.check_path(self.leaf, action=action), 0)
+        after = victim.stat()
+        self.assertEqual((before.st_uid, before.st_gid, before.st_mode), (after.st_uid, after.st_gid, after.st_mode))
+        file = self.parent / "plugin_data"
+        file.write_bytes(b"fixture")
+        self.assertNotEqual(self.check_path(file, "plugin"), 0)
+
+    def test_parent_link_or_untrusted_parent_blocks_creation(self):
+        actual = self.anchor / "other"
+        self.parent.rename(actual)
+        self.parent.symlink_to(actual)
+        self.assertNotEqual(self.check_path(self.leaf), 0)
+        self.assertNotEqual(self.check_path(self.leaf, action="prepare"), 0)
+        self.assertFalse((actual / "updates").exists())
+        self.parent.unlink()
+        actual.rename(self.parent)
+        self.parent.chmod(0o777)
+        self.assertNotEqual(self.check_path(self.leaf), 0)
+
+    @skipUnless(os.geteuid() == 0, "changing directory groups requires root")
+    def test_prepare_sets_only_the_leaf_owner_and_mode_and_is_repeatable(self):
+        import grp
+        import pwd
+        parent = self.parent.stat()
+        for _ in range(2):
+            self.assertEqual(self.check_path(self.leaf, action="prepare"), 0)
+            info = self.leaf.stat()
+            self.assertEqual(info.st_uid, pwd.getpwnam("nobody").pw_uid)
+            self.assertEqual(info.st_gid, grp.getgrnam("www-data").gr_gid)
+            self.assertEqual(info.st_mode & 0o7777, 0o2750)
+        now = self.parent.stat()
+        self.assertEqual((now.st_uid, now.st_gid, now.st_mode), (parent.st_uid, parent.st_gid, parent.st_mode))
 
 
 class UpdatesLocationTests(SimpleTestCase):
@@ -516,13 +588,13 @@ class UpdatesLocationTests(SimpleTestCase):
 
     def test_install_sh_wires_the_option_to_the_folder_the_environment_and_the_checks(self):
         for needle in ("--serve-updates)", 'env_set RAVIX_UPDATES_PUBLISH_DIR "$UPDATES_DIR"', "nginx_add_updates \"$TMP_SITE\"", "nginx_add_updates \"$UP_TMP\"",
-                       "must not be inside", 'chown "$APP_USER:www-data" "$UPDATES_DIR"'):
+                       "must not be inside", 'nginx_safe_dir "$UPDATES_DIR" updates prepare'):
             self.assertIn(needle, SCRIPT, needle)
         self.assertNotIn("UPDATES_DIR=", NGINX)  # the template stays the same for every other site
 
     @skipUnless(shutil.which("nginx"), "nginx is not installed")
     def test_the_patched_file_passes_nginx_t(self):
-        _rc, text = add_updates(NGINX.replace("location /_plugin_files/", "location /gone/"), "/tmp/updates")
+        _rc, text = add_updates(NGINX.replace("location /_plugin_files/", "location /gone/"), "/srv/ravix/updates")
         with tempfile.TemporaryDirectory() as tmp:
             proc = nginx_test(text.replace("/srv/ravix/", f"{tmp}/").replace("include /etc/nginx/ravix-proxy.conf;", "return 204;"), tmp)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -544,7 +616,11 @@ class UpdatesLocationTests(SimpleTestCase):
             for f in (*files.iterdir(), Path(tmp, "secret.txt")):
                 os.chmod(f, 0o644)
             port = free_port()
-            _rc, site = add_updates(f"server {{\n    listen 127.0.0.1:{port};\n    location / {{\n        return 404;\n    }}\n}}\n", str(files))
+            rc, site = add_updates(f"server {{\n    listen 127.0.0.1:{port};\n    location / {{\n        return 404;\n    }}\n}}\n")
+            self.assertEqual(rc, 0)
+            self.assertIn("disable_symlinks on;", site)
+            site = site.replace("/srv/ravix/updates/", f"{files}/")
+            (files / "linked.txt").symlink_to(Path(tmp, "secret.txt"))
             Path(tmp, "site.conf").write_text(site)
             main = Path(tmp, "nginx.conf")
             main.write_text(f"daemon on;\npid {tmp}/nginx.pid;\nerror_log {tmp}/error.log;\nevents {{}}\nhttp {{\n  access_log off;\n"
@@ -566,6 +642,7 @@ class UpdatesLocationTests(SimpleTestCase):
                 self.assertEqual(get("/updates/v1/ravix-core-1.0.0.zip")[1]["Content-Type"], "application/zip")
                 self.assertTrue(get("/updates/v1/index.json.sig")[1]["Content-Type"].startswith("text/plain"))
                 self.assertEqual(get("/updates/v1/missing.zip")[0], 404)
+                self.assertIn(get("/updates/v1/linked.txt")[0], (403, 404))
                 self.assertIn(get("/updates/v1/")[0], (403, 404))  # no directory listing
                 self.assertEqual(get("/updates/v1/../secret.txt")[0], 404)
                 self.assertEqual(get("/updates/v1/%2e%2e/secret.txt")[0], 404)

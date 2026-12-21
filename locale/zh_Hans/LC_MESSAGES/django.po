@@ -2907,10 +2907,8 @@ msgid "Install token"
 msgstr "安装令牌"
 
 #: apps/installer/forms.py
-msgid ""
-"It is printed in the service log; or run: python manage.py "
-"ravix_install_token"
-msgstr "它会输出到服务日志中；或运行：python manage.py ravix_install_token"
+msgid "To retrieve it, run: python manage.py ravix_install_token"
+msgstr "要获取令牌，请运行：python manage.py ravix_install_token"
 
 #: apps/installer/forms.py
 msgid "Superadmin username"
@@ -14097,3 +14095,47 @@ msgstr "更新指南"
 
 msgid "The server still runs the previous version of this plugin. Restart the server (for example: sudo systemctl restart ravix), then try again."
 msgstr "服务器仍在运行此插件的旧版本。请重启服务器（例如：sudo systemctl restart ravix），然后重试。"
+
+#: apps/plugins/installer.py
+msgid "The backup file already exists."
+msgstr "备份文件已存在。"
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL backup path."
+msgstr "PostgreSQL 备份路径无效。"
+
+#: apps/updater/backup.py
+msgid "Invalid managed backup or theme path."
+msgstr "受管理的备份或主题路径无效。"
+
+#: apps/updater/backup.py
+msgid "Invalid PostgreSQL port."
+msgstr "PostgreSQL 端口无效。"
+
+#: apps/updater/package.py
+msgid "Conflicting file names in package."
+msgstr "软件包中的文件名冲突。"
+
+#: apps/updater/pipeline.py
+msgid "Invalid theme identifier."
+msgstr "主题标识符无效。"
+
+#: apps/updater/pipeline.py
+msgid "The installed theme path is invalid."
+msgstr "已安装主题的路径无效。"
+
+#: apps/updater/work.py
+msgid "Duplicate file name in update bundle."
+msgstr "更新包中存在重复的文件名。"
+
+#: apps/updater/work.py
+msgid "Invalid update bundle member."
+msgstr "更新包中存在无效的条目。"
+
+#: apps/plugins/sources.py:55
+msgid "Invalid registry or CONNECT proxy configuration."
+msgstr "插件仓库或 CONNECT 代理的配置无效。"
+
+#: apps/plugins/sources.py:71
+msgid "Cannot connect to the registry."
+msgstr "无法连接到插件仓库。"

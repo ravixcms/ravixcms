@@ -48,7 +48,7 @@ def expected_token() -> str:
         where = (gettext("Saved to %(path)s; or run: python manage.py ravix_install_token") % {"path": path})
     except OSError:
         where = gettext("Could not be saved (the folder is not writable); set RAVIX_INSTALL_TOKEN in the environment")
-    logger.warning(cli_gettext("Ravix install token (for the /install/ page): %s — %s"), value, where)
+    logger.warning(cli_gettext("Ravix generated an install token. %s"), where)
     return value
 
 

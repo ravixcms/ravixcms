@@ -3,11 +3,30 @@
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-11-22
+## [0.11.0] - Unreleased
 
-A small, backward-compatible addition to the theme contract so a theme can design the shop pages itself. A theme that ships none of the new files, and every existing site, behaves exactly as in 0.10.1.
+**Before upgrading an existing Docker site with media**, follow the [offline migration guide](docs/restore-recovery.md). Stop writers, including scheduled backups, and take a snapshot. Keep the existing mounts and use the new image to run `media_layout.py --migrate` and `--check` before restarting the web service. A rebuild alone stops at the legacy media check.
+
+### Security
+- Added configurable [REST API rate limits](docs/api.md) and an opt-in policy that returns HTTP 503 when the shared counter is unavailable. Language changes check the request origin. Application logs redact order tokens and no longer print generated installation tokens.
+- Plugin registry connections use validated destination addresses. Plugin and updater operations reject unsafe archive paths and verify backup files before recovery. The installer restricts Nginx aliases to approved directories.
+- Updated Django to 5.2.20 in both locks. The installer uses `pip --require-hashes` with `requirements.hashes.lock` (22 dependencies, 408 SHA-256 hashes). CI checks clean installs on Python 3.11–3.13.
+
+### VPS installation and migration
+- Run `bash install.sh --check-only` to check the OS, architecture, CPU, memory, disk space and free inodes. The [VPS profiles](docs/vps-compatibility.md) (ECONOMY, STANDARD and PROFESSIONAL) cap automatic Gunicorn worker selection. Explicit worker settings take precedence.
+- For the [supported legacy 0.10.x layout](docs/installer.md) tested at `0.10.0` (`2c9c074`), back up first and run the installer from a trusted copy outside `/srv/ravix` without `--serve-updates`. It validates the layout before handing the parent directory to `ravix-deploy`. A dependency failure leaves the live code and active virtual environment in place. The deployment account and prepared permissions can remain for the next run.
+- During migration and resume, the installer accepts the old pip cache only at `/srv/ravix/.cache` as a real directory owned by `ravix:ravix` with mode `0755`, no extra ACL and no mount boundary. It leaves the contents untouched and outside managed backups and restores.
+
+### Backup, restore and rollback
+- PostgreSQL restore verifies the manifest and stages selected archives before changing the database. Preview with `--dry-run`. Overlay keeps extra files by default, while `--exact` replaces only the selected trees. Restore preserves the destination ownership, modes and ACLs.
+- PostgreSQL and file publication are separate steps. An unfinished restore blocks normal startup on standard installations. Keep writers stopped and follow the [recovery journal](docs/restore-recovery.md). Use `--resume` for `publishing`. For `database-pending`, investigate the uncertain commit before authorizing `--retry-database`.
+- Plugin upgrades use an atomic directory exchange. Theme recovery avoids overwriting an unexpected destination. If automatic rollback cannot finish, the updater records `needs_recovery` and retains recovery data. [Manual rollback](docs/upgrade.md) requires explicit confirmation of data loss. For manual PostgreSQL recovery, use `pg_restore --exit-on-error --single-transaction` and verify the database and files before restarting services.
+
+### Shared hosting and database compatibility
+- Shared hosting checks uploaded update bundles before applying them. Tests cover signed updates, checksum mismatches and invalid archive members. CI covers PostgreSQL 16, MariaDB 10.11 and a Python 3.11 shared hosting installation without root, Redis or systemd.
 
 ### Themes
+- Themes can override shop pages individually. Existing themes that omit the new templates keep the default shop pages.
 - **Shop page overrides.** A theme may ship any of `templates/shop/list.html`, `detail.html`, `cart.html`, `checkout.html`, `order.html` and `my_orders.html`. Each one replaces that shop page with a full theme page (usually extending `base.html`) and receives plain data in `shop_page` (`apps/shop/dto.py`): products, categories, pagination, cart lines, totals, checkout form fields, order items and events, with money already formatted for the visitor's language and currency and a CSRF token for the page's forms. Themes never receive models, forms, the session or the request, and a customer's name, phone and address are never passed. Without the file the page is the core's own, inside `page_detail.html`, as before; if an overriding template fails to render the standard page is shown and the error is logged. The payment-gateway redirect and sandbox pages are not overridable.
 - **`shop` and `account` on every page.** `shop` (`enabled`, `cart_count`, `cart_url`, `list_url`, `orders_url`) and `account` (`authenticated`, `name`, `login_url`, `register_url`, `account_url`, `logout_url`) are now part of the context of every public page, so a header can show the cart size and a sign-in or account link. The cart and the signed-in state are read only when the request has a session cookie: a visitor without one gets `0` / signed out and the page stays cacheable.
 - Documented in `docs/themes.md` (shop and account state, shop page overrides). `api_version` stays `1`: nothing existing changed.

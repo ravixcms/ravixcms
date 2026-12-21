@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs Ravix on Ubuntu 22.04 / 24.04 / 26.04: Python, PostgreSQL, a system user, Gunicorn + systemd, Nginx and Let's Encrypt (certbot).
+# Installs Ravix on qualified Ubuntu and Debian VPS candidates: Python, PostgreSQL, a system user, Gunicorn + systemd, Nginx and Let's Encrypt (certbot).
 #
 #   sudo ./install.sh                                   # interactive; asks before every change
 #   sudo ./install.sh --domain example.com --email me@example.com --yes   # non-interactive
@@ -34,6 +34,7 @@ LE_EMAIL=""
 WWW=1
 ASSUME_YES=0
 DRY_RUN=0
+CHECK_ONLY=0
 SSL=1
 NGINX=1
 SYSTEMD=auto
@@ -74,6 +75,7 @@ usage() {
   t "  --serve-updates DIR  publisher's site only: nginx serves the signed update files in DIR at /updates/v1/"; echo
   t "  --lang CODE      language of these messages (same as RAVIX_CLI_LANG; 'fa' ships with Ravix)"; echo
   t "  -y, --yes        answer “yes” to every question (non-interactive)"; echo
+  t "  --check-only     report VPS eligibility without changing anything"; echo
   t "  -n, --dry-run    change nothing; only print"; echo
   t "  -h, --help"; echo
 }
@@ -89,9 +91,10 @@ while [ $# -gt 0 ]; do
     --no-nginx) NGINX=0; SSL=0; shift;;
     --no-systemd) SYSTEMD=no; shift;;
     --source) SRC="$(cd "${2:?}" && pwd)"; shift 2;;
-    --serve-updates) UPDATES_DIR="${2:?}"; UPDATES_DIR="${UPDATES_DIR%/}"; shift 2;;
+    --serve-updates) UPDATES_DIR="${2:?}"; UPDATES_DIR="${UPDATES_DIR%/}"; [ -n "$UPDATES_DIR" ] || exit 2; shift 2;;
     --lang) shift 2;;
     -y|--yes) ASSUME_YES=1; shift;;
+    --check-only) CHECK_ONLY=1; shift;;
     -n|--dry-run) DRY_RUN=1; shift;;
     -h|--help) usage; exit 0;;
     *) t "Unknown option: %s" "$1" >&2; echo >&2; usage >&2; exit 2;;
@@ -186,8 +189,77 @@ nginx_enable_http2() {  # nginx_enable_http2 FILE VERSION: turns HTTP/2 on in ev
     sed -i -E '/^[[:space:]]*listen[[:space:]]+[^;#]*443[^;#]*[[:space:]]ssl/{/http2/!s/\bssl\b/ssl http2/}' "$f"
   fi
 }
-nginx_safe_prefix() { [[ "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/$ ]]; }   # a URL prefix that is safe to put into an nginx location (ends with /)
-nginx_safe_dir() { [[ "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$ ]]; }   # an absolute folder that is safe to put into an nginx alias
+nginx_safe_prefix() { [[ "$1" != */./* && "$1" != */../* && "$1" =~ ^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/$ ]]; }   # a URL prefix that is safe to put into an nginx location (ends with /)
+nginx_safe_dir() {
+  # Only the two Installer-owned leaves may be created or have metadata changed.
+  # The alternate private alias is for an existing, separately managed site.
+  /usr/bin/python3 -I -B - "$1" "$2" "${3:-check}" <<'PYDIR'
+import grp
+import os
+import pwd
+import sys
+
+raw, role, action = sys.argv[1:]
+leaf = {"updates": "updates", "plugin": "plugin_data"}.get(role)
+if not leaf or action not in ("check", "prepare"):
+    sys.exit(1)
+anchor = "/srv"
+if role == "plugin" and action == "check" and raw == "/data/ravix/plugin_data":
+    anchor = "/data"
+if raw != anchor + "/ravix/" + leaf:
+    sys.exit(1)
+
+flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+def mount(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        return next(line.split()[1] for line in info if line.startswith("mnt_id:"))
+
+def uid_for(name):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+try:
+    fd = os.open(anchor, flags)
+    root = os.fstat(fd)
+    if root.st_uid != 0 or root.st_mode & 0o022:
+        sys.exit(1)
+    parent = os.open("ravix", flags, dir_fd=fd)
+    info = os.fstat(parent)
+    if info.st_uid not in (0, uid_for("ravix-deploy")) or info.st_mode & 0o022:
+        sys.exit(1)
+    if action == "prepare":
+        if os.geteuid() != 0:
+            sys.exit(1)
+        try:
+            os.mkdir(leaf, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    child = os.open(leaf, flags, dir_fd=parent)
+except FileNotFoundError:
+    # A missing component is normal on a fresh install, only during preflight.
+    sys.exit(0 if action == "check" else 1)
+except OSError:
+    sys.exit(1)
+
+uid = uid_for("ravix")
+info = os.fstat(child)
+if info.st_uid not in (0, uid) or mount(child) != mount(parent):
+    sys.exit(1)
+if action == "prepare":
+    gid = grp.getgrnam("www-data" if role == "updates" else "ravix").gr_gid
+    mode = 0o2750 if role == "updates" else 0o750
+    if uid is None:
+        sys.exit(1)
+    os.fchown(child, uid, gid)
+    os.fchmod(child, mode)
+    result = os.fstat(child)
+    if (result.st_uid, result.st_gid, result.st_mode & 0o7777) != (uid, gid, mode):
+        sys.exit(1)
+PYDIR
+}
 nginx_plugin_location_exists() {  # nginx_plugin_location_exists FILE PREFIX: 0 = FILE already has "location PREFIX {" (also "location ^~ PREFIX {")
   local esc
   esc="$(printf '%s' "$2" | sed 's/[][\.*^$/]/\\&/g')"
@@ -196,7 +268,7 @@ nginx_plugin_location_exists() {  # nginx_plugin_location_exists FILE PREFIX: 0 
 nginx_updates_location_exists() { nginx_plugin_location_exists "$1" /updates/v1/; }   # 0 = FILE already has "location /updates/v1/ {"
 nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only /updates/v1/ location (the signed update files in DIR) before "location / {". 0 = added, 1 = nothing to do
   local f="$1" dir="${2%/}" tmp
-  nginx_safe_dir "$dir" || return 1
+  nginx_safe_dir "$dir" updates || return 1
   nginx_updates_location_exists "$f" && return 1
   grep -qE '^[[:space:]]*location[[:space:]]+/[[:space:]]*\{' "$f" || return 1
   tmp="$(mktemp)"
@@ -204,6 +276,7 @@ nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only 
       print ind "# Official update files (signed packages, index.json and its signature): public, read-only, plain files."
       print ind "location /updates/v1/ {"
       print ind "    alias " dir "/;"
+      print ind "    disable_symlinks on;"
       print ind "    autoindex off;"
       print ind "    default_type application/octet-stream;"
       print ind "    types { application/json json; application/zip zip; text/plain sig; }"
@@ -215,12 +288,12 @@ nginx_add_updates() {  # nginx_add_updates FILE DIR: adds the public, read-only 
 }
 nginx_render_plugin_files() {  # nginx_render_plugin_files FILE PREFIX DIR: makes the template's /_plugin_files/ block use the real prefix and folder
   local f="$1" prefix="$2" dir="${3%/}"
-  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" || return 1
+  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" plugin || return 1
   sed -i -E "s|^([[:space:]]*location[[:space:]]+)/_plugin_files/([[:space:]]*\{)|\1${prefix}\2|; s|^([[:space:]]*alias[[:space:]]+)/srv/ravix/plugin_data/;|\1${dir}/;|" "$f"
 }
 nginx_add_plugin_files() {  # nginx_add_plugin_files FILE PREFIX DIR: adds the internal plugin-files location before "location / {". 0 = added, 1 = nothing to do
   local f="$1" prefix="$2" dir="${3%/}" tmp
-  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" || return 1
+  nginx_safe_prefix "$prefix" && nginx_safe_dir "$dir" plugin || return 1
   nginx_plugin_location_exists "$f" "$prefix" && return 1
   grep -qE '^[[:space:]]*location[[:space:]]+/[[:space:]]*\{' "$f" || return 1
   tmp="$(mktemp)"
@@ -229,6 +302,7 @@ nginx_add_plugin_files() {  # nginx_add_plugin_files FILE PREFIX DIR: adds the i
       print ind "location " prefix " {"
       print ind "    internal;"
       print ind "    alias " dir "/;"
+      print ind "    disable_symlinks on;"
       print ind "    add_header X-Content-Type-Options nosniff;"
       print ind "    add_header Content-Security-Policy \"default-src '"'"'none'"'"'; sandbox\";"
       print ind "}" }
@@ -249,17 +323,36 @@ forget_install_token() {  # removes RAVIX_INSTALL_TOKEN from ravix.env (the inst
 
 # ----------------------------------------------------------------- 0. preliminary checks
 step "Checking prerequisites"
-[ "$(id -u)" = 0 ] || die "Run as root: sudo ./install.sh"
-if [ "$DRY_RUN" = 0 ]; then mkdir -p "$(dirname "$LOG_FILE")"; exec > >(tee -a "$LOG_FILE") 2>&1; fi
-. /etc/os-release 2>/dev/null || true
-UNKNOWN_OS="$(t "unknown")"
-if [ "${ID:-}" != "ubuntu" ] || { [ "${VERSION_ID:-}" != "22.04" ] && [ "${VERSION_ID:-}" != "24.04" ] && [ "${VERSION_ID:-}" != "26.04" ]; }; then
-  if [ "${RAVIX_SKIP_OS_CHECK:-0}" = 1 ]; then warn "The system %s is not supported; continuing because of RAVIX_SKIP_OS_CHECK=1" "${PRETTY_NAME:-$UNKNOWN_OS}"
-  else die "Only Ubuntu 22.04, 24.04 and 26.04 are supported (this system: %s)." "${PRETTY_NAME:-$UNKNOWN_OS}"; fi
+if [ -f "$SRC/manage.py" ] && [ -f "$SRC/requirements.lock" ]; then
+  :
+else
+  die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"
 fi
-[ "${VERSION_ID:-}" = "26.04" ] && warn "Ubuntu 26.04 is new: it brings PostgreSQL 18, Python 3.13 and systemd 259. The code is tested on it in CI, but this installer has not yet been run on a real 26.04 server; read the output of every step."
-ok "Operating system: %s" "${PRETTY_NAME:-?}"
-if [ ! -f "$SRC/manage.py" ] || [ ! -f "$SRC/requirements.lock" ]; then die "The Ravix code was not found in %s (manage.py / requirements.lock). Pass --source." "$SRC"; fi
+[ -x /usr/bin/python3 ] || die "The read-only VPS preflight requires the distribution's /usr/bin/python3."
+VPS_PROFILE="$(/usr/bin/python3 -I -B "$HERE/deploy/vps_preflight.py" --application "$BASE" --backup "$BACKUP_DIR")" || die "VPS preflight failed before installation."
+ok "VPS test profile: %s" "$VPS_PROFILE"
+[ "$CHECK_ONLY" = 0 ] || exit 0
+[ "$(id -u)" = 0 ] || die "Run as root: sudo ./install.sh"
+layout() { /usr/bin/python3 -I -B "$HERE/deploy/install_layout.py" "$@"; }
+LAYOUT_ID="$(layout probe)" || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+MIGRATING=0
+case "$LAYOUT_ID" in
+  legacy:*|resume:*)
+    MIGRATING=1
+    SOURCE_REAL="$(realpath -e "$SRC")"
+    INSTALL_REAL="$(realpath -e "$HERE")"
+    if [ -n "$UPDATES_DIR" ] || [[ "$SOURCE_REAL/" == "$BASE/"* || "$INSTALL_REAL/" == "$BASE/"* ]]; then
+      die "Use a separate trusted release and the default directories for legacy migration."
+    fi
+    ;;
+  managed:*|fresh:*) nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data";;
+  *) die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv.";;
+esac
+if [ -n "$UPDATES_DIR" ]; then
+  nginx_safe_dir "$UPDATES_DIR" updates || die "--serve-updates requires a safe /srv/ravix/updates directory."
+fi
+if [ "$DRY_RUN" = 0 ]; then mkdir -p "$(dirname "$LOG_FILE")"; exec > >(tee -a "$LOG_FILE") 2>&1; fi
+. /etc/os-release
 ok "Code: %s" "$SRC"
 if have_systemd; then ok "systemd is active"; else warn "systemd is not running; no service/timer is created (normal in a container)"; SYSTEMD=no; fi
 
@@ -271,7 +364,6 @@ else
 fi
 if [ -n "$UPDATES_DIR" ]; then
   [ "$NGINX" = 1 ] || die "--serve-updates needs nginx (do not combine it with --no-nginx)."
-  nginx_safe_dir "$UPDATES_DIR" || die "--serve-updates needs a plain absolute folder such as /srv/ravix/updates."
   case "$UPDATES_DIR/" in "$APP_DIR"/*) die "--serve-updates must not be inside %s: the code folder is replaced on every update." "$APP_DIR";; esac
 fi
 if [ "$SSL" = 1 ]; then ask LE_EMAIL "Email for Let's Encrypt (empty = no email):"; fi
@@ -306,17 +398,24 @@ fi
 # Python >= 3.11 (Ubuntu 22.04 only has 3.10 => python3.12 from deadsnakes, with your confirmation)
 PYBIN=""
 for c in python3.13 python3.12 python3.11 python3; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then PYBIN="$(command -v "$c")"; break; fi
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 13) else 1)' 2>/dev/null \
+     && "$c" -I -B -m ensurepip --version >/dev/null 2>&1; then PYBIN="$(command -v "$c")"; break; fi
 done
 if [ -z "$PYBIN" ]; then
-  warn "Python 3.11 or newer was not found (Ubuntu %s has an older version)." "${VERSION_ID:-?}"
-  confirm "Add the deadsnakes repository and install python3.12?" || die "Python >= 3.11 is required."
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends software-properties-common
-  run add-apt-repository -y ppa:deadsnakes/ppa
-  run apt-get update -y
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3.12 python3.12-venv
-  PYBIN=/usr/bin/python3.12
+  if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 22.04 ]; then
+    [ "$DRY_RUN" = 1 ] || die "A Python 3.11–3.13 interpreter with matching venv and ensurepip is required."
+    PYBIN=/usr/bin/python3
+  else
+    warn "Python 3.11 or newer was not found (Ubuntu %s has an older version)." "${VERSION_ID:-?}"
+    confirm "Add the deadsnakes repository and install python3.12?" || die "Python >= 3.11 is required."
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends software-properties-common
+    run add-apt-repository -y ppa:deadsnakes/ppa
+    run apt-get update -y
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3.12 python3.12-venv
+    PYBIN=/usr/bin/python3.12
+  fi
 fi
+[ "$DRY_RUN" = 1 ] || "$PYBIN" -I -B -m ensurepip --version >/dev/null || die "The selected Python cannot seed virtualenvs. Install the matching venv package."
 ok "Python: %s (%s)" "$PYBIN" "$("$PYBIN" -V 2>&1 || echo '?')"
 
 # ----------------------------------------------------------------- 2. user and folders
@@ -332,12 +431,17 @@ step "System user and folders"
 if id "$APP_USER" >/dev/null 2>&1; then ok "The user %s exists" "$APP_USER"
 else
   confirm "Create the system user “%s” (no login, home=%s)?" "$APP_USER" "$BASE" || die "The user is required."
-  run adduser --system --group --home "$BASE" --shell /usr/sbin/nologin "$APP_USER"
+  run adduser --system --group --no-create-home --home "$BASE" --shell /usr/sbin/nologin "$APP_USER"
 fi
 if id "$DEPLOY_USER" >/dev/null 2>&1; then ok "The user %s exists" "$DEPLOY_USER"
 else
   confirm "Create the system user “%s” (applies updates; no login)?" "$DEPLOY_USER" || die "The user is required."
   run adduser --system --ingroup "$APP_USER" --no-create-home --home /nonexistent --shell /usr/sbin/nologin "$DEPLOY_USER"
+fi
+if [ "$DRY_RUN" = 0 ]; then
+  layout claim "$LAYOUT_ID" || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+  nginx_safe_dir "$BASE/plugin_data" plugin || die "Unsafe plugin data directory: %s" "$BASE/plugin_data"
+  if [ "$MIGRATING" = 1 ]; then ok "Legacy layout verified. The deploy account now controls /srv/ravix. Code and active virtualenv have not been switched."; fi
 fi
 if getent group "$APP_USER" | grep -qw www-data; then ok "www-data is a member of the group %s" "$APP_USER"
 else
@@ -349,22 +453,21 @@ need_dirs=0; for d in "${DIRS[@]}"; do [ -d "$BASE/$d" ] || need_dirs=1; done
 [ -d "$ENV_DIR" ] && [ -d "$BACKUP_DIR" ] && [ -d "$CACHE_DIR" ] || need_dirs=1
 if [ "$need_dirs" = 1 ]; then
   confirm "Create the folders under %s, %s and %s?" "$BASE" "$ENV_DIR" "$BACKUP_DIR" || die "The folders are required."
-  for d in "${DIRS[@]}"; do run mkdir -p "$BASE/$d"; done
   run mkdir -p "$ENV_DIR" "$BACKUP_DIR" "$CACHE_DIR"
 else ok "The folders exist"
 fi
 if [ "$DRY_RUN" = 0 ]; then
-  chown "$DEPLOY_USER:$APP_USER" "$BASE"; chmod 750 "$BASE"
-  chown "$APP_USER:www-data" "$BASE/media"; chmod 2750 "$BASE/media"
-  for d in shop_private plugin_data plugins_installed themes_installed registry_packages; do chown "$APP_USER:$APP_USER" "$BASE/$d"; chmod 750 "$BASE/$d"; done
-  for d in update_work update_backups; do chown "$DEPLOY_USER:$APP_USER" "$BASE/$d"; chmod 2750 "$BASE/$d"; done   # the executor writes; the web user may read
-  chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR"; chmod 2750 "$JOBS_DIR"
-  chown "$DEPLOY_USER:$APP_USER" "$JOBS_DIR/queue"; chmod 2770 "$JOBS_DIR/queue"
-  chown "$APP_USER:$APP_USER" "$BASE/plugin_backups"; chmod 700 "$BASE/plugin_backups"
-  chown "$APP_USER:$APP_USER" "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  if [ -n "$UPDATES_DIR" ]; then mkdir -p "$UPDATES_DIR"; chown "$APP_USER:www-data" "$UPDATES_DIR"; chmod 2750 "$UPDATES_DIR"; fi   # the release plugin writes here; nginx (www-data) reads
-  chown "$APP_USER:www-data" "$CACHE_DIR"; chmod 750 "$CACHE_DIR"
-  chown root:"$APP_USER" "$ENV_DIR"; chmod 750 "$ENV_DIR"
+  # No path-based ownership change under a formerly web-writable parent.
+  layout folders || die "Unsafe installation layout. Stopped before changing the code, database or active virtualenv."
+  if [ "$MIGRATING" = 0 ]; then
+    nginx_safe_dir "$BASE/plugin_data" plugin prepare || die "Cannot safely prepare directory: %s" "$BASE/plugin_data"
+    chown "$APP_USER:$APP_USER" "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+    chown "$APP_USER:www-data" "$CACHE_DIR"; chmod 750 "$CACHE_DIR"
+    chown root:"$APP_USER" "$ENV_DIR"; chmod 750 "$ENV_DIR"
+  fi
+  if [ -n "$UPDATES_DIR" ]; then
+    nginx_safe_dir "$UPDATES_DIR" updates prepare || die "Cannot safely prepare directory: %s" "$UPDATES_DIR"
+  fi
 fi
 
 # ----------------------------------------------------------------- 3. virtualenv and dependencies (built FIRST: a failure here changes nothing)
@@ -405,6 +508,7 @@ fi
 
 # ----------------------------------------------------------------- 4. code
 step "Application code"
+PREVIOUS=""
 CODE_SNAP=""   # a copy of the current code, made just before it is replaced (used to put it back if the new code cannot start)
 if [ "$SRC" = "$APP_DIR" ]; then ok "The code is already in %s" "$APP_DIR"
 else
@@ -417,27 +521,38 @@ else
   fi
   if [ "$do_sync" = 1 ]; then
     if [ -f "$APP_DIR/manage.py" ] && [ "$DRY_RUN" = 0 ]; then
-      CODE_SNAP="$BASE/update_backups/code-before-install-$(date +%Y%m%d-%H%M%S).tar.gz"
-      if ! tar -czf "$CODE_SNAP" -C "$BASE" app; then rm -f "$CODE_SNAP"; die "A copy of the current code could not be made (disk full?); nothing was changed."; fi
+      CODE_SNAP="$(mktemp "$BASE/update_backups/code-before-install-XXXXXXXXXX.tar.gz")"
+      if ! tar --one-file-system -czf "$CODE_SNAP" -C "$BASE" app; then rm -f "$CODE_SNAP"; die "A copy of the current code could not be made (disk full?); nothing was changed."; fi
       chmod 600 "$CODE_SNAP"
       ok "A copy of the current code was saved: %s" "$CODE_SNAP"
     fi
-    run rsync -a --exclude='.git' --exclude='.github' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' \
+    # Never overlay a web-owned code tree as root. Populate a new tree from the
+    # trusted source, then exchange it with the original without copying user files.
+    DEST="$APP_DIR"
+    if [ "$MIGRATING" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+      PREVIOUS="$(mktemp -d "$BASE/app.previous-XXXXXXXXXX")"
+      DEST="$PREVIOUS"
+    fi
+    COPY_MODE="Du=rwx,Dg=rx,Do=,Fu=rwX,Fg=rX,Fo="
+    run rsync -a --no-devices --no-specials --safe-links --chown="$DEPLOY_USER:$APP_USER" --chmod="$COPY_MODE" --exclude='/plugins' \
+      --exclude='.git' --exclude='.github' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='*.pyc' \
       --exclude='db.sqlite3' --exclude='*.sqlite3' --exclude='.env' --exclude='.env.*' --exclude='/media' --exclude='/staticfiles' \
       --exclude='/shop_private' --exclude='/plugin_data' --exclude='/plugins_installed' --exclude='/plugin_backups' --exclude='/themes_installed' \
       --exclude='/registry_packages' --exclude='/update_work' --exclude='/update_backups' --exclude='/install_token' \
-      --exclude='/dist' --exclude='/keys' --exclude='*.key' --exclude='/certs' "$SRC"/ "$APP_DIR"/
-  elif [ ! -f "$APP_DIR/manage.py" ]; then die "The code is required."
+      --exclude='/dist' --exclude='/keys' --exclude='*.key' --exclude='/certs' "$SRC"/ "$DEST"/
+    if [ -d "$SRC/plugins" ]; then
+      run rsync -a --no-devices --no-specials --safe-links --chown="root:$APP_USER" --chmod="$COPY_MODE" \
+        --exclude='__pycache__' --exclude='*.pyc' "$SRC/plugins/" "$DEST/plugins/"
+    fi
+    if [ -n "$PREVIOUS" ]; then
+      ln -s "$BASE/media" "$DEST/media"
+      layout exchange "${PREVIOUS##*/}" || die "Could not safely exchange the old and new application directories."
+    fi
+  elif [ "$MIGRATING" = 1 ] || [ ! -f "$APP_DIR/manage.py" ]; then die "The code is required."
   else warn "The code was not updated"; fi
 fi
 if [ "$DRY_RUN" = 0 ] && [ -d "$APP_DIR" ]; then
-  chown -R "$DEPLOY_USER:$APP_USER" "$APP_DIR"
-  chmod -R u+rwX,g+rX,g-w,o-rwx "$APP_DIR"
-  # bundled plugins: read-only for the service user (as in docs/deployment.md). Because the folder is root:ravix 750, the units
-  # MUST give the process the group ravix (SupplementaryGroups=ravix), or listing it fails with PermissionError.
-  [ -d "$APP_DIR/plugins" ] && { chown -R root:"$APP_USER" "$APP_DIR/plugins"; chmod -R g-w,o-rwx "$APP_DIR/plugins"; }
   [ -e "$APP_DIR/media" ] || ln -s "$BASE/media" "$APP_DIR/media"   # MEDIA_ROOT = BASE_DIR/media
-  chown -h "$APP_USER:$APP_USER" "$APP_DIR/media" 2>/dev/null || true
 fi
 
 CODE="$APP_DIR"; [ -d "$APP_DIR/deploy" ] || CODE="$SRC"   # in dry-run the code has not been copied yet
@@ -449,8 +564,13 @@ if [ "$SWITCH_VENV" = 1 ]; then
     if ! envsh_deploy "$NEW_VENV/bin/python" manage.py check >/dev/null; then
       if [ -n "$CODE_SNAP" ] && [ -f "$CODE_SNAP" ]; then
         FAILED_APP="$BASE/app.failed-$(date +%Y%m%d-%H%M%S)"
-        if mv "$APP_DIR" "$FAILED_APP" && tar -xzf "$CODE_SNAP" -C "$BASE"; then ok "The previous code was put back (the rejected code is in %s)" "$FAILED_APP"
-        else warn "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"; fi
+        if [ -n "$PREVIOUS" ]; then
+          layout exchange "${PREVIOUS##*/}" || die "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"
+          mv -T "$PREVIOUS" "$FAILED_APP"
+        elif ! mv -T "$APP_DIR" "$FAILED_APP" || ! tar -xzf "$CODE_SNAP" -C "$BASE"; then
+          die "Putting the previous code back failed; restore it from %s" "$CODE_SNAP"
+        fi
+        ok "The previous code was put back (the rejected code is in %s)" "$FAILED_APP"
       fi
       die "The new code cannot run in the new virtualenv. The previous code was put back and the old virtualenv was left in place; the site was not touched."
     fi
@@ -498,12 +618,18 @@ if [ -r "$ENV_FILE" ]; then
     warn "Line %s of %s (%s): the value has spaces or characters such as < > & ; without quotes. Ravix reads it correctly, but a shell that runs “source” on the file stops with a syntax error. Put the value in double quotes: %s=\"…\"" "$UQ_LINE" "$ENV_FILE" "$UQ_KEY" "$UQ_KEY"
   done < <(env_unquoted "$ENV_FILE")
 fi
+FRESH_SETTINGS=0
 if [ ! -f "$ENV_FILE" ]; then
+  FRESH_SETTINGS=1
   confirm "Create %s (mode 640, random secrets)?" "$ENV_FILE" || die "The settings file is required."
   [ "$DRY_RUN" = 1 ] || { install -m 640 -o root -g "$APP_USER" /dev/null "$ENV_FILE"; printf '# created by install.sh — never put secrets in the code repository\n' >> "$ENV_FILE"; }
 fi
 ALLOWED="$DOMAIN"; ORIGINS="https://$DOMAIN"
 if [ "$WWW" = 1 ] && [ "$NGINX" = 1 ] && [[ "$DOMAIN" == *.* ]]; then ALLOWED="$DOMAIN,www.$DOMAIN"; ORIGINS="https://$DOMAIN,https://www.$DOMAIN"; fi
+if [ "$FRESH_SETTINGS" = 1 ]; then
+  env_set RAVIX_VPS_PROFILE "$VPS_PROFILE"
+  if [ "$VPS_PROFILE" = economy ]; then env_set DB_CONN_MAX_AGE 0; fi
+fi
 env_set DJANGO_SETTINGS_MODULE config.settings.production
 env_set DJANGO_SECRET_KEY "$("$PYBIN" -c 'import secrets; print(secrets.token_urlsafe(64))')"
 env_set DJANGO_ALLOWED_HOSTS "$ALLOWED"

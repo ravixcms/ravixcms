@@ -40,6 +40,8 @@ class PublicSiteSerializer(SiteSettingsSerializer):
 
 
 class SiteSettingsAPIView(generics.RetrieveUpdateAPIView):
+    ravix_rate_scope = "public"
+    ravix_write_rate_scope = "write"
     permission_classes = [PublicReadAdminWrite]
     http_method_names = ["get", "patch", "put", "head", "options"]
 

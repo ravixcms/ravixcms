@@ -1,5 +1,6 @@
 """Every editor endpoint checks the session, the capability, the object permission, CSRF and the content type."""
 import json
+from unittest.mock import patch
 
 from django.test import Client, override_settings
 from django.urls import reverse
@@ -89,6 +90,16 @@ class AccessTests(StudioBase):
         self.assertEqual(r.status_code, 400)
         r = c.post(reverse("studio:api_draft", args=[doc.pk]), "[1]", content_type="application/json")
         self.assertEqual(r.status_code, 400)
+
+    @override_settings(DEBUG=False)
+    def test_unexpected_service_error_is_not_returned_as_input_validation(self):
+        doc = self.document_for()
+        client = Client(raise_request_exception=False)
+        client.force_login(self.admin)
+        with patch.object(services, "validate_for", side_effect=ValueError("private synthetic diagnostic")):
+            response = jpost(client, self.urls(doc)["render"], {"document": simple_doc()})
+        self.assertEqual(response.status_code, 500)
+        self.assertNotContains(response, "private synthetic diagnostic", status_code=500)
 
     def test_oversized_bodies_are_refused(self):
         doc = self.document_for()
@@ -190,6 +201,40 @@ class EditorFlowTests(StudioBase):
         state = jpost(self.c, url, {"action": "unpublish"}).json()
         self.assertIsNone(state["live"])
         self.assertEqual(jpost(self.c, url, {"action": "unpublish"}).status_code, 409)
+
+    def test_unknown_request_error_uses_public_message_in_both_languages(self):
+        from django.conf import settings
+        from django.utils.translation import gettext, override
+        from apps.studio.views import RequestDataError
+
+        doc = self.put_draft(simple_doc("validation"))
+        url = reverse("studio:api_draft", args=[doc.pk])
+        marker = "internal diagnostic marker"
+        for language in ("fa", "en"):
+            with self.subTest(language=language), override(language), patch(
+                "apps.studio.views.ApiView.json_body", side_effect=RequestDataError(marker)
+            ):
+                expected = gettext("Your request could not be processed.")
+                self.c.cookies[settings.LANGUAGE_COOKIE_NAME] = language
+                response = jpost(self.c, url, {"revision": 0})
+                self.assertEqual(response.status_code, 400)
+                self.assertNotContains(response, marker, status_code=400)
+                self.assertEqual(response.json()["error"], expected)
+
+    def test_workflow_errors_do_not_expose_internal_diagnostics(self):
+        doc = self.put_draft(simple_doc("flow"))
+        marker = "internal diagnostic marker"
+        cases = (
+            ("publish_draft", "api_versions", {"action": "publish"}, 409),
+            ("export_document", "api_export", None, 404),
+            ("import_into_draft", "api_import", {"payload": {}}, 422),
+        )
+        for method, route, payload, status in cases:
+            with self.subTest(route=route), patch.object(services, method, side_effect=services.WorkflowError(marker)):
+                url = reverse(f"studio:{route}", args=[doc.pk])
+                response = self.c.get(url) if payload is None else jpost(self.c, url, payload)
+                self.assertEqual(response.status_code, status)
+                self.assertNotContains(response, marker, status_code=status)
 
     def test_version_actions_restore_and_rollback(self):
         doc = self.put_draft(simple_doc("one"))

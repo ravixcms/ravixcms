@@ -116,7 +116,7 @@
     S.conflict = true;
     var body = el("p", { text: t.conflictBody + (r.by ? " (" + r.by + ")" : "") });
     openDialog(t.conflictTitle, body, [
-      [t.conflictLoad, function () { loadState(true).then(function () { S.conflict = false; }); }, ""],
+      [t.conflictLoad, function () { loadState().then(function () { S.conflict = false; }); }, ""],
       [t.conflictOverwrite, function () {
         S.rev = r.revision; S.conflict = false;
         api(urls.draft, "POST", { document: S.doc, revision: S.rev, overwrite: true }).then(function (x) {
@@ -131,7 +131,7 @@
       S.otherEditor = r.otherEditor;
       banner("other", "warn", r.otherEditor ? fmt(t.otherEditor, r.otherEditor.name) : null);
       if (r.revision > S.rev && !S.dirty && !S.saving) {
-        banner("newer", "info", t.conflictBody + (r.updatedBy ? " (" + r.updatedBy + ")" : ""), [[t.conflictLoad.split(" (")[0], function () { banner("newer", "info", null); loadState(true); }]]);
+        banner("newer", "info", t.conflictBody + (r.updatedBy ? " (" + r.updatedBy + ")" : ""), [[t.conflictLoad.split(" (")[0], function () { banner("newer", "info", null); loadState(); }]]);
       }
     });
   }
@@ -191,7 +191,7 @@
   // ================================================================== preview
   function schedulePreview() { clearTimeout(timers.preview); timers.preview = setTimeout(renderPreview, 250); }
   function renderPreview() {
-    if (!S.previewReady) return;
+    if (!S.previewReady || !S.loaded) return;
     var seq = ++S.previewSeq;
     $("stu-preview-busy").hidden = false;
     api(urls.render, "POST", { document: S.doc }).then(function (r) {
@@ -606,7 +606,7 @@
   window.addEventListener("beforeunload", function (e) { if (S.dirty && !S.conflict) { e.preventDefault(); e.returnValue = ""; } });
 
   // ================================================================== boot
-  function loadState(force) {
+  function loadState() {
     return api(urls.state).then(function (r) {
       if (!r.ok) { status(r.error || t.saveFailed, "error"); return; }
       S.doc = r.document; S.rev = r.revision; S.versions = r.versions; S.live = r.live; S.canPublish = r.canPublish; S.dirty = false;
@@ -615,9 +615,9 @@
       banner("other", "warn", r.otherEditor ? fmt(t.otherEditor, r.otherEditor.name) : null);
       refreshPublishButton(); updateUndoButtons(); renderTree(); renderInspector();
       status(t.saved, "saved");
-      if (force) renderPreview();
-      $("stu").setAttribute("data-state", "ready");
       S.loaded = true;
+      renderPreview();
+      $("stu").setAttribute("data-state", "ready");
     });
   }
   function bind() {
@@ -658,7 +658,7 @@
     }, cfg.iconPaths || {});
     buildPalette(); bind(); setLeftTab("widgets");
     frame.src = urls.preview;
-    loadState(false).then(function () { clearInterval(timers.ping); timers.ping = setInterval(ping, 30000); });
+    loadState().then(function () { clearInterval(timers.ping); timers.ping = setInterval(ping, 30000); });
     if (cfg.targetUrl) { /* link back to the live page is offered from the versions dialog */ }
   }
   boot();
