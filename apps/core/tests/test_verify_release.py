@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -6,10 +7,54 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.verify_release import official_key_problems
+from apps.core.version import RAVIX_VERSION
+from scripts.verify_release import REQUIRED, official_key_problems
 
 
 class VerifyReleaseTests(unittest.TestCase):
+    def test_archive_excludes_build_tools_and_verifier_rejects_each_one(self):
+        tools = ("scripts/ci_install_browser.sh", "scripts/ci_pg_client.sh",
+                 "scripts/lighthouse_studio.py", "scripts/make_hash_lock.py")
+        keep = {*REQUIRED, "scripts/vps_smoke.sh", "scripts/vps_smoke_check_log.sh", "scripts/ravix_sign.py",
+                "install.sh", "apps/installer/services.py", "deploy/install_layout.py", "deploy/vps_preflight.py",
+                "deploy/restore_backup.py", "deploy/restore_guard.py", "deploy/media_layout.py"}
+        root = f"ravix-{RAVIX_VERSION}/"
+        with tempfile.TemporaryDirectory() as tmp:
+            # Use the working copy's attributes without changing the project's index or requiring a commit.
+            repo = Path(tmp, "source")
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            for name in {*keep, *tools, ".gitattributes", "apps/core/official.py"}:
+                target = repo / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(Path(name).read_bytes())
+            subprocess.run(["git", "-c", "core.autocrlf=false", "add", "-f", "."], cwd=repo, check=True)
+            tree = subprocess.check_output(["git", "write-tree"], cwd=repo, text=True).strip()
+            clean = subprocess.check_output(["git", "archive", "--format=zip", f"--prefix={root}", tree], cwd=repo)
+            archive = Path(tmp, f"ravix-{RAVIX_VERSION}.zip")
+            archive.write_bytes(clean)
+            with zipfile.ZipFile(archive) as package:
+                for name in tools:
+                    self.assertNotIn(root + name, package.namelist())
+                for name in keep:
+                    self.assertEqual(package.read(root + name), Path(name).read_bytes(), name)
+
+            for extra in (None, *tools):
+                with self.subTest(extra=extra):
+                    if extra:
+                        archive.write_bytes(clean)
+                        with zipfile.ZipFile(archive, "a") as package:
+                            package.write(extra, root + extra)
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    archive.with_name("SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, "scripts/verify_release.py", str(archive), "--version", RAVIX_VERSION],
+                        capture_output=True, text=True, encoding="utf-8",
+                    )
+                    self.assertEqual(result.returncode, 1 if extra else 0, result.stdout + result.stderr)
+                    if extra:
+                        self.assertIn("ابزار CI یا ساخت بسته", result.stdout)
+                        self.assertEqual(result.stdout.count("FAIL  "), 1, result.stdout)
+
     def test_two_distinct_public_keys_pass(self):
         keys = [
             f"key-{number}:core:{base64.b64encode(bytes([number]) * 32).decode()}"
