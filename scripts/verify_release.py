@@ -34,6 +34,7 @@ FORBIDDEN = [
     (r"^\.github(/|$)", "زیرساخت CI"),
     (r"^\.gitattributes$", ".gitattributes"),
     (r"^scripts/(e2e_[^/]*|verify_release\.py|vps_theme_install_check\.py|bandit_check\.sh)$", "اسکریپت آزمایش/انتشار"),
+    (r"^scripts/(ci_install_browser\.sh|ci_pg_client\.sh|lighthouse_studio\.py|make_hash_lock\.py)$", "ابزار CI یا ساخت بسته"),
     (r"^\.bandit-baseline\.json$", "baseline ابزار توسعه"),
     (r"^\.gitleaks\.toml$", "پیکربندی ابزار توسعه"),
     (r"(^|/)\.env$", "فایل .env"),
