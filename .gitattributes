@@ -8,6 +8,8 @@
 
 # آزمون‌های خودکار (هر برنامه)
 apps/*/tests export-ignore
+apps/core/testing.py export-ignore
+config/testrunner.py export-ignore
 
 # اسکریپت‌های آزمایش و انتشار (فقط توسعه‌دهنده/ناشر)
 scripts/e2e_*.py export-ignore
